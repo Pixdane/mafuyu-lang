@@ -1,0 +1,3 @@
+(library
+ (name mafuyu_lang)
+ (public_name mafuyu-lang))

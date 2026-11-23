@@ -1,0 +1,15 @@
+# Dune / OCaml
+_build/
+*.install
+.merlin
+
+# Nix / direnv
+result
+result-*
+.direnv/
+
+# macOS
+.DS_Store
+
+# Editor
+.vscode/
