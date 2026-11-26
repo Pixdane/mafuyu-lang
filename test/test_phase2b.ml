@@ -125,7 +125,14 @@ let instance_info ?(binders = []) ?(premises = []) head trait_name :
   }
 
 let solver_env traits instances : Solver.env =
-  { Solver.traits; instances; lookup_newtype = (fun _ -> None) }
+  {
+    Solver.traits;
+    instances;
+    lookup_newtype = (fun _ -> None);
+    lookup_nominal = (fun _ -> None);
+    current_module = "Test";
+    builtins = (fun _ -> None);
+  }
 
 let solve_once env constraint_ givens =
   let state = Solver.create env in
@@ -959,21 +966,15 @@ let test_match_types_binds_only_supplied_binders () =
   Alcotest.check Alcotest.bool "head mismatch fails" true
     (Solver.match_types [ binder ] ~pattern ~target:bool_info = None)
 
-let test_no_fabricated_builtin_witnesses () =
-  let declaration predicate =
-    Printf.sprintf "val require : forall a. %s a => a -> Bool\nlet require _ = true\n"
-      predicate
+let test_nonpersistable_function_has_no_witness () =
+  let declaration =
+    "val require : forall a. Persist a => a -> Bool\nlet require _ = true\n"
   in
-  List.iter
-    (fun (predicate, argument) ->
-      let source = declaration predicate in
-      ignore (check_source source);
-      ignore
-        (check_source_error ~phases:[ Diagnostic.Type ]
-           (source ^ "pub let main () = require " ^ argument)
-        )
+  ignore (check_source declaration);
+  ignore
+    (check_source_error ~phases:[ Diagnostic.Type ]
+       (declaration ^ "pub let main () = require (fun (x : Int) -> x)")
     )
-    [ ("TypeRep", "1"); ("Persist", "(fun (x : Int) -> x)") ]
 
 let test_persist_marker_survives_opaque_export () =
   match check_source "pub opaque newtype Saved = Saved Int deriving (Persist)" with
@@ -981,6 +982,9 @@ let test_persist_marker_survives_opaque_export () =
       match Module_iface.find_type module_.iface "Saved" with
       | Some (Kind.Nominal nominal) ->
           Alcotest.(check bool) "exported marker" true nominal.persist_marker;
+          Alcotest.(check bool)
+            "validated persistence exported" true
+            (nominal.persistable = Some true);
           Alcotest.(check bool)
             "representation hidden" true
             (Option.is_none nominal.newtype_rhs);
@@ -1050,7 +1054,7 @@ let () =
         [
           case "evidence-zero-slots" test_evidence_zero_slot_classification;
           case "match-types" test_match_types_binds_only_supplied_binders;
-          case "no-fabricated-witnesses" test_no_fabricated_builtin_witnesses;
+          case "nonpersistable-function" test_nonpersistable_function_has_no_witness;
           case "opaque-persist-marker" test_persist_marker_survives_opaque_export;
         ]
       );

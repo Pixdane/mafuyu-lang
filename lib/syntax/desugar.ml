@@ -99,6 +99,7 @@ let rec occurs_free_typ name (t : typ) =
       || option_exists (occurs_free_typ name) tail
   | T_row (items, tail) ->
       occurs_free_row_items name items || option_exists (occurs_free_typ name) tail
+  | T_kinded (typ, _) -> occurs_free_typ name typ
 
 and occurs_free_row_items name = function
   | Row_fields fields -> List.exists (fun (_, t) -> occurs_free_typ name t) fields
@@ -202,6 +203,9 @@ let rec conv_typ (t : typ) : (C.typ, Diagnostic.t) result =
       let* items = conv_row_items items in
       let* tail = conv_opt_typ tail in
       Ok (at (C.T_row (items, tail)))
+  | T_kinded (typ, kind) ->
+      let* typ = conv_typ typ in
+      Ok (at (C.T_kinded (typ, conv_kind kind)))
 
 and conv_opt_typ (t : typ option) : (C.typ option, Diagnostic.t) result =
   match t with

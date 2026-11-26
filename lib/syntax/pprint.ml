@@ -377,6 +377,7 @@ and s_atom_type tk (t : S.typ) =
       delimited "#{" "}" (fields ^^ tail_doc)
   | S.T_variant (branches, tail) -> s_variant_type tk branches tail
   | S.T_row (items, tail) -> s_row_type_items tk items tail
+  | S.T_kinded (typ, kind) -> parens (s_typ tk typ ^^ txt " : " ^^ s_kind tk kind)
   | S.T_app _ | S.T_arrow _ | S.T_forall _ | S.T_qualified _ -> parens (s_typ tk t)
 
 and s_variant_type tk branches tail =
@@ -896,6 +897,7 @@ and c_atom_type (t : C.typ) =
         match tail with None -> empty | Some t' -> txt " | " ^^ c_atom_type t'
       in
       delimited "{" "}" (body ^^ tail_doc)
+  | C.T_kinded (typ, kind) -> parens (c_typ typ ^^ txt " : " ^^ c_kind kind)
   | C.T_app _ | C.T_forall _ | C.T_qualified _ -> parens (c_typ t)
 
 and c_constraint_prefix cs =

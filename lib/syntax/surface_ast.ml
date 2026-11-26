@@ -49,6 +49,7 @@ and type_node =
   | T_record of (name * typ) list * typ option
   | T_variant of (name * typ option) list * typ option
   | T_row of row_items * typ option
+  | T_kinded of typ * kind
 
 and row_items = Row_fields of (name * typ) list | Row_traits of typ list
 and constraint_ = constraint_node located

@@ -9,6 +9,7 @@ type input = { name : string; filename : string; program : C.program }
 type lowering = {
   scopes : (string, Pattern.scope) Hashtbl.t;
   nominals : (int, Pattern.nominal) Hashtbl.t;
+  promoted : (int, Types.tcon_info list) Hashtbl.t;
   constructors : (int * string, Pattern.constructor) Hashtbl.t;
   definitions : (D.global, Pattern.definition) Hashtbl.t;
   mutable modules : D.modul list;
@@ -31,6 +32,7 @@ let make_lowering () =
   {
     scopes = Hashtbl.create 8;
     nominals = Hashtbl.create 32;
+    promoted = Hashtbl.create 8;
     constructors = Hashtbl.create 32;
     definitions = Hashtbl.create 16;
     modules = [];
@@ -280,12 +282,22 @@ let freeze_export span name typ =
     type_fail span "public value %s has an unresolved weak type: %s" name (Types.show typ);
   Types.freeze typ
 
+let rec result_kind = function
+  | Types.KArrow (_, result) -> result_kind result
+  | kind -> kind
+
 let register_nominals (lowering : lowering) name (headers : Kind.checked_headers) =
   List.iter
     (fun (decl : Kind.declaration) ->
       match decl.entry with
       | Alias _ -> ()
       | Nominal nominal ->
+          ( match result_kind nominal.info.kind with
+          | Types.KUser (stamp, _) ->
+              let existing = Option.value (find lowering.promoted stamp) ~default:[] in
+              Hashtbl.replace lowering.promoted stamp (nominal.info :: existing)
+          | _ -> ()
+          );
           let layout = nominal.layout in
           let constructors =
             List.map
@@ -661,8 +673,8 @@ let lower_dictionaries (context : Pattern.env) traits defaults dictionaries =
   @ match dictionaries with [] -> [] | _ -> [ D.Dictionaries dictionaries ]
 
 let lower_program (lowering : lowering) ~name ~headers ~program ~imports ~env
-    ~value_target ~typed_patterns ~groups ~recursive ~typed_values ~skipped_builtin
-    ~traits ~defaults ~dictionaries =
+    ~value_target ~typed_patterns ~groups ~recursive ~typed_values ~traits ~defaults
+    ~dictionaries =
   register_nominals lowering name headers;
   let scope : Pattern.scope =
     {
@@ -700,9 +712,7 @@ let lower_program (lowering : lowering) ~name ~headers ~program ~imports ~env
             Hashtbl.add lowering.definitions (name, key) definition;
             None
         | C.D_builtin (_, C.B_val (symbol, _, primitive)) ->
-            let key = text symbol in
-            if skipped_builtin key then None
-            else Some (D.Builtin ((name, key), primitive, decl.span))
+            Some (D.Builtin ((name, text symbol), primitive, decl.span))
         | _ -> None
       )
       program
@@ -712,6 +722,12 @@ let lower_program (lowering : lowering) ~name ~headers ~program ~imports ~env
       current = name;
       scope = Hashtbl.find lowering.scopes;
       nominal = find lowering.nominals;
+      promoted =
+        (function
+        | Types.KUser (stamp, _) ->
+            Option.value (find lowering.promoted stamp) ~default:[]
+        | _ -> []
+        );
       definition = Hashtbl.find lowering.definitions;
     }
   in
@@ -736,6 +752,54 @@ let lower_program (lowering : lowering) ~name ~headers ~program ~imports ~env
         groups
   in
   lowering.modules <- { D.name; declarations } :: lowering.modules
+
+let persistence_lookup ~module_name ~is_stdlib ~interfaces
+    (headers : Kind.checked_headers) program =
+  let nominals = Hashtbl.create 32 in
+  let remember (nominal : Kind.nominal) =
+    Hashtbl.replace nominals nominal.info.stamp nominal
+  in
+  Names.iter
+    (fun _ iface -> List.iter remember (Module_iface.persistence_nominals iface))
+    interfaces;
+  List.iter
+    (fun (declaration : Kind.declaration) ->
+      match declaration.entry with
+      | Kind.Nominal nominal ->
+          if is_stdlib && nominal.persist_marker && nominal.layout = Kind.Abstract then
+            nominal.persistable <- Some true;
+          remember nominal
+      | Kind.Alias _ -> ()
+    )
+    headers.types;
+  let lookup_nominal = find nominals in
+  let validate span symbol =
+    match headers.env.lookup_type [ text symbol ] with
+    | Some (Kind.Nominal header) -> (
+        let nominal = Hashtbl.find nominals header.info.stamp in
+        if nominal.persist_marker then
+          match
+            Persist.validate_opaque ~current_module:module_name ~lookup_nominal nominal
+          with
+          | Persist.Proved -> nominal.persistable <- Some true
+          | Persist.Blocked ->
+              type_fail span "cannot establish Persist for opaque type '%s'"
+                nominal.info.name
+          | Persist.Refuted reason ->
+              type_fail span "opaque type '%s' cannot derive Persist: %s"
+                nominal.info.name reason
+      )
+    | _ -> assert false
+  in
+  List.iter
+    (fun (declaration : C.decl) ->
+      match declaration.node with
+      | C.D_type (C.Public_opaque, def) -> validate declaration.span def.type_name
+      | C.D_newtype (C.Public_opaque, def) -> validate declaration.span def.newtype_name
+      | _ -> ()
+    )
+    program;
+  lookup_nominal
 
 let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
     ~prior_instances program =
@@ -817,8 +881,23 @@ let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
       ~lookup_newtype program
   in
   let instances = explicit @ List.map fst derived in
+  let lookup_nominal =
+    persistence_lookup ~module_name:name ~is_stdlib ~interfaces headers program
+  in
+  let builtins key =
+    match headers.env.lookup_type [ "Core"; key ] with
+    | Some (Kind.Nominal nominal) -> Some nominal.info
+    | _ -> None
+  in
   let solver : Solver.env =
-    { traits = all_traits; instances = instances @ prior_instances; lookup_newtype }
+    {
+      traits = all_traits;
+      instances = instances @ prior_instances;
+      lookup_newtype;
+      lookup_nominal;
+      current_module = name;
+      builtins;
+    }
   in
   let constructors = Hashtbl.create 16 in
   let records =
@@ -924,14 +1003,11 @@ let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
       validate_signature;
     }
   in
-  let skipped_builtin key = is_stdlib && String.equal key "pack" in
   let register_signature (decl : C.decl) visibility symbol typ =
     let key = text symbol in
-    if not (skipped_builtin key) then (
-      let scheme = Kind.signature headers.env typ in
-      validate_signature typ.span scheme;
-      unique signatures decl.span "value signature" key (visibility, decl.span, scheme)
-    )
+    let scheme = Kind.signature headers.env typ in
+    validate_signature typ.span scheme;
+    unique signatures decl.span "value signature" key (visibility, decl.span, scheme)
   in
   let definitions_order =
     List.filter_map
@@ -1045,8 +1121,7 @@ let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
   Option.iter
     (fun lowering ->
       lower_program lowering ~name ~headers ~program ~imports ~env ~value_target
-        ~typed_patterns ~groups ~recursive ~typed_values ~skipped_builtin ~traits
-        ~defaults ~dictionaries
+        ~typed_patterns ~groups ~recursive ~typed_values ~traits ~defaults ~dictionaries
     )
     lowering;
   { name; iface; typed }

@@ -1,6 +1,6 @@
 type t
-(** The in-memory interface of a checked module; private definitions and opaque
-    representations are absent. *)
+(** A checked module's in-memory interface. Private names and opaque representations are
+    absent from public lookup. *)
 
 val create :
   kinds:(string * Core_ast.visibility * Types.kind) list ->
@@ -28,5 +28,10 @@ val find_pattern : t -> string -> Infer.pattern_entry option
 val find_constructor : t -> string -> Kind.constructor option
 val values : t -> (string * Types.t) list
 val types : t -> (string * Kind.type_entry) list
+
+val persistence_nominals : t -> Kind.nominal list
+(** Stamped metadata for structural persistence only. No additional names are exported,
+    and opaque payloads are absent even here. *)
+
 val traits : t -> Trait_check.trait_info list
 val instances : t -> Trait_check.instance_info list

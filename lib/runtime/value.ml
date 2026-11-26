@@ -22,12 +22,163 @@ let force_once (cell, thunk) =
       else match Atomic.get cell with Some published -> published | None -> assert false
     )
 
-(** Reserved type-evidence representation. Phase 1b never builds witnesses, so the
-    representation stays empty and abstract. *)
+(** Injective four-node runtime type representation.
+
+    Nodes are interned in a weak table behind a mutex, so two domains that describe the
+    same closed type observe the very same node and therefore the same [id]. Identity is
+    purely structural: [RCon] compares stamps only (the printed name is carried but never
+    part of identity), while compound nodes compare their children's [id]s. Arrays held by
+    a node are copied both on construction and on every [desc] read, so no caller can
+    corrupt an intern key. *)
 module TypeRep : sig
-  type t
+  type con = { stamp : int; name : string }
+
+  type desc =
+    | RCon of con
+    | RApp of t * t
+    | RRowType of (string * t) array
+      (* UTF-8 byte order, stable; an outer shadow precedes the slot it shadows. *)
+    | RRowProto of t array
+  (* Strictly ascending by [id], duplicate free. *)
+
+  and t
+  (* Abstract: the record and, crucially, the arrays used as weak-table keys are
+         reachable only through [id] and the copying [desc] accessor. *)
+
+  val id : t -> int
+  val desc : t -> desc
+  val equal : t -> t -> bool
+  val compare : t -> t -> int
+  val show : t -> string
+  val con : stamp:int -> name:string -> t
+  val app : t -> t -> t
+  val row_type : (string * t) array -> t
+  val row_proto : t array -> t
 end = struct
-  type t = |
+  type con = { stamp : int; name : string }
+
+  type desc =
+    | RCon of con
+    | RApp of t * t
+    | RRowType of (string * t) array
+    | RRowProto of t array
+
+  and t = { id : int; desc : desc }
+
+  module Key = struct
+    type nonrec t = t
+
+    let hash_string text =
+      let hash = ref 1 in
+      String.iter (fun character -> hash := (!hash * 65599) + Char.code character) text;
+      !hash
+
+    let hash (rep : t) =
+      match rep.desc with
+      | RCon con -> (con.stamp * 65599) + 2
+      | RApp (function_, argument) -> (((function_.id * 65599) + argument.id) * 65599) + 3
+      | RRowType fields ->
+          Array.fold_left
+            (fun hash (label, field) ->
+              (((hash * 65599) + hash_string label) * 65599) + field.id
+            )
+            4 fields
+      | RRowProto elements ->
+          Array.fold_left (fun hash element -> (hash * 65599) + element.id) 5 elements
+
+    let equal (left : t) (right : t) =
+      match (left.desc, right.desc) with
+      | RCon left, RCon right -> left.stamp = right.stamp
+      | RApp (left_function, left_argument), RApp (right_function, right_argument) ->
+          left_function.id = right_function.id && left_argument.id = right_argument.id
+      | RRowType left, RRowType right ->
+          Array.length left = Array.length right
+          && Array.for_all2
+               (fun (left_label, left_field) (right_label, right_field) ->
+                 String.equal left_label right_label && left_field.id = right_field.id
+               )
+               left right
+      | RRowProto left, RRowProto right ->
+          Array.length left = Array.length right
+          && Array.for_all2 (fun left right -> left.id = right.id) left right
+      | RCon _, _ | RApp _, _ | RRowType _, _ | RRowProto _, _ -> false
+  end
+
+  module Table = Weak.Make (Key)
+
+  let table : Table.t = Table.create 1024
+  let mutex = Mutex.create ()
+  let next_id = Atomic.make 1
+
+  let intern desc =
+    Mutex.lock mutex;
+    Fun.protect
+      ~finally:(fun () -> Mutex.unlock mutex)
+      (fun () ->
+        let candidate = { id = 0; desc } in
+        match Table.find_opt table candidate with
+        | Some rep -> rep
+        | None ->
+            let rep = { id = Atomic.fetch_and_add next_id 1; desc } in
+            Table.add table rep;
+            rep
+      )
+
+  let id rep = rep.id
+
+  let desc rep =
+    match rep.desc with
+    | RCon _ as node -> node
+    | RApp _ as node -> node
+    | RRowType fields -> RRowType (Array.copy fields)
+    | RRowProto elements -> RRowProto (Array.copy elements)
+
+  let equal left right = left.id = right.id
+  let compare left right = Int.compare left.id right.id
+
+  let rec show rep =
+    match rep.desc with
+    | RCon con -> con.name
+    | RApp (function_, argument) ->
+        Printf.sprintf "(%s %s)" (show function_) (show argument)
+    | RRowType fields ->
+        if Array.length fields = 0 then "{}"
+        else
+          let parts =
+            Array.to_list
+              (Array.map (fun (label, field) -> label ^ " : " ^ show field) fields)
+          in
+          "{ " ^ String.concat ", " parts ^ " }"
+    | RRowProto elements ->
+        if Array.length elements = 0 then "{}"
+        else "{ " ^ String.concat ", " (Array.to_list (Array.map show elements)) ^ " }"
+
+  let con ~stamp ~name = intern (RCon { stamp; name })
+  let app function_ argument = intern (RApp (function_, argument))
+
+  let row_type entries =
+    let fields = Array.copy entries in
+    Array.stable_sort (fun (left, _) (right, _) -> String.compare left right) fields;
+    intern (RRowType fields)
+
+  let row_proto entries =
+    let elements = Array.copy entries in
+    Array.stable_sort (fun left right -> Int.compare left.id right.id) elements;
+    let length = Array.length elements in
+    let unique =
+      if length = 0 then elements
+      else
+        let buffer = Array.make length elements.(0) in
+        let count = ref 1 in
+        for index = 1 to length - 1 do
+          if elements.(index).id <> elements.(!count - 1).id then begin
+            buffer.(!count) <- elements.(index);
+            incr count
+          end
+        done;
+        Array.sub buffer 0 !count
+    in
+    intern (RRowProto unique)
 end
 
 type value =
@@ -49,6 +200,11 @@ type value =
   | VFunN of (value array -> value)
   | VDict of { supers : value once_cell array; methods : value array }
   | VRowDict of (int * value) array
+  | VProtoEntry of TypeRep.t * value
+    (* Internal anchor for a protocol dictionary entry. The ground protocol witness stays
+       strongly reachable exactly as long as the entry does, so weak interning can never
+       hand out a fresh [TypeRep.id] for the same protocol after a GC. Never produced by
+       surface expressions; [proto_dict_find] unwraps it. *)
   | VOnce of value once_cell
     (* Internal lazy dictionary evidence. Never produced by surface expressions other
        than the evidence-lowering nodes; forcing it yields the wrapped dictionary. *)
@@ -81,7 +237,33 @@ let sorted_fields entries =
 let record entries = VRec { uid = 0; fields = sorted_fields entries }
 let variant tag payload = VVariant { uid = 0; tag; payload }
 let poly sym payload = VPolyVar { uid = 0; sym = Symbol.id sym; depth = 0; payload }
-let any rep dicts payload = VAny { uid = 0; rep; dicts; payload }
+
+(** A [VAny] row is keyed by ground protocol [TypeRep.id] and stored strictly ascending.
+    Canonical typed protocol arrays are stored verbatim: same-row repacking must share the
+    original [VAny.dicts] array (LANGUAGE_DESIGN.md §5.2), and every entry is already a
+    [VProtoEntry] anchoring its witness. Only non-canonical arrays (direct kernel or
+    diagnostic construction) are defensively sorted into a fresh array. *)
+let canonical_proto_entries entries =
+  let length = Array.length entries in
+  let rec ascending index =
+    index >= length
+    || (fst entries.(index - 1) < fst entries.(index) && ascending (index + 1))
+  in
+  if length = 0 || ascending 1 then entries
+  else begin
+    let copy = Array.copy entries in
+    Array.stable_sort (fun (left, _) (right, _) -> Int.compare left right) copy;
+    Array.iteri
+      (fun index (identifier, _) ->
+        if index > 0 && identifier = fst copy.(index - 1) then
+          raise (Error "duplicate protocol dictionary entry")
+      )
+      copy;
+    copy
+  end
+
+let any rep dicts payload =
+  VAny { uid = 0; rep; dicts = canonical_proto_entries dicts; payload }
 
 (** All [once_cell] superclass slots are built without forcing their thunks; the
     caller-supplied methods are already fully evaluated method values. *)
@@ -168,8 +350,211 @@ let row_dict_rest symbol row =
   let length = Array.length entries in
   let result = Array.make (length - 1) entries.(0) in
   Array.blit entries 0 result 0 index;
+  Array.blit entries index result (index + 1) (length - index - 1);
+  VRowDict result
+
+(* -------------------------------------------------------------------------- *)
+(* Protocol rows and type evidence                                            *)
+(* -------------------------------------------------------------------------- *)
+
+(** Protocol dictionaries are keyed by the ground protocol constructor's [TypeRep.id].
+    They are the runtime shape of [Impls t r] and of [VAny.dicts]; both must stay strictly
+    ascending by key so that a [RRowProto] and its dictionary array share one index. *)
+let proto_dict_empty = VRowDict [||]
+
+let proto_entry_index key entries =
+  let rec lower low high =
+    if low = high then low
+    else
+      let middle = low + ((high - low) / 2) in
+      if fst entries.(middle) < key then lower (middle + 1) high else lower low middle
+  in
+  lower 0 (Array.length entries)
+
+let proto_dict_extend proto_rep entry dict =
+  let entries = row_dict_entries dict in
+  let key = TypeRep.id proto_rep in
+  let anchored = VProtoEntry (proto_rep, entry) in
+  let index = proto_entry_index key entries in
+  let length = Array.length entries in
+  if index < length && fst entries.(index) = key then begin
+    (* Re-inserting an existing protocol keeps the row a set. *)
+    let result = Array.copy entries in
+    result.(index) <- (key, anchored);
+    VRowDict result
+  end
+  else
+    let result = Array.make (length + 1) (key, anchored) in
+    Array.blit entries 0 result 0 index;
+    result.(index) <- (key, anchored);
+    Array.blit entries index result (index + 1) (length - index);
+    VRowDict result
+
+(** Entries inserted through {!proto_dict_extend} carry a hidden witness anchor so the
+    weak-interned protocol representation cannot be collected while the entry lives. Raw
+    entries remain readable for direct-kernel constructions. *)
+let unwrap_proto_entry = function VProtoEntry (_, entry) -> entry | entry -> entry
+
+let proto_dict_find proto_rep dict =
+  let entries = row_dict_entries dict in
+  let key = TypeRep.id proto_rep in
+  let index = proto_entry_index key entries in
+  if index < Array.length entries && fst entries.(index) = key then
+    unwrap_proto_entry (snd entries.(index))
+  else
+    raise
+      (Error
+         (Printf.sprintf "protocol dictionary has no entry for %s" (TypeRep.show proto_rep)
+         )
+      )
+
+let proto_dict_remove proto_rep dict =
+  let entries = row_dict_entries dict in
+  let key = TypeRep.id proto_rep in
+  let index = proto_entry_index key entries in
+  let length = Array.length entries in
+  if index >= length || fst entries.(index) <> key then
+    raise
+      (Error
+         (Printf.sprintf "protocol dictionary has no entry for %s" (TypeRep.show proto_rep)
+         )
+      );
+  let result = Array.make (length - 1) entries.(0) in
+  Array.blit entries 0 result 0 index;
   Array.blit entries (index + 1) result index (length - index - 1);
   VRowDict result
+
+let as_typerep name value =
+  match value with VTypeRep rep -> rep | _ -> raise (Error (name ^ " expects a TypeRep"))
+
+let typerep_con stamp name = VTypeRep (TypeRep.con ~stamp ~name)
+
+let typerep_app function_ argument =
+  let function_ = as_typerep "type application" function_ in
+  let argument = as_typerep "type application" argument in
+  VTypeRep (TypeRep.app function_ argument)
+
+let typerep_row_type entries =
+  let entries =
+    Array.map (fun (label, rep) -> (label, as_typerep "row type" rep)) entries
+  in
+  VTypeRep (TypeRep.row_type entries)
+
+let typerep_row_proto entries =
+  VTypeRep (TypeRep.row_proto (Array.map (as_typerep "protocol row") entries))
+
+(* A row extension prepends the freshly written slot, so with equal UTF-8 labels an
+   outer shadow sorts before the slot it shadows. *)
+let typerep_row_type_extend label field tail =
+  let field = as_typerep "row extension" field in
+  let tail = as_typerep "row extension" tail in
+  match TypeRep.desc tail with
+  | TypeRep.RRowType fields ->
+      VTypeRep (TypeRep.row_type (Array.append [| (Symbol.text label, field) |] fields))
+  | _ -> raise (Error "row extension expects a row type representation")
+
+let typerep_row_proto_extend proto tail =
+  let proto = as_typerep "protocol row extension" proto in
+  let tail = as_typerep "protocol row extension" tail in
+  match TypeRep.desc tail with
+  | TypeRep.RRowProto elements ->
+      VTypeRep (TypeRep.row_proto (Array.append [| proto |] elements))
+  | _ -> raise (Error "protocol row extension expects a protocol row representation")
+
+let typerep_app_fun value =
+  match TypeRep.desc (as_typerep "type application projection" value) with
+  | TypeRep.RApp (function_, _) -> VTypeRep function_
+  | _ -> raise (Error "type application projection expects an applied type")
+
+let typerep_app_arg value =
+  match TypeRep.desc (as_typerep "type application projection" value) with
+  | TypeRep.RApp (_, argument) -> VTypeRep argument
+  | _ -> raise (Error "type application projection expects an applied type")
+
+let typerep_row_item index value =
+  match TypeRep.desc (as_typerep "row item projection" value) with
+  | TypeRep.RRowType fields ->
+      if index < 0 || index >= Array.length fields then
+        raise (Error "row item index is out of bounds")
+      else VTypeRep (snd fields.(index))
+  | TypeRep.RRowProto elements ->
+      if index < 0 || index >= Array.length elements then
+        raise (Error "protocol row item index is out of bounds")
+      else VTypeRep elements.(index)
+  | _ -> raise (Error "row item projection expects a row representation")
+
+let typerep_row_type_field label value =
+  match TypeRep.desc (as_typerep "row field projection" value) with
+  | TypeRep.RRowType fields ->
+      let name = Symbol.text label in
+      let rec find index =
+        if index >= Array.length fields then
+          raise (Error (Printf.sprintf "row type has no field '%s'" name))
+        else if String.equal (fst fields.(index)) name then VTypeRep (snd fields.(index))
+        else find (index + 1)
+      in
+      find 0
+  | _ -> raise (Error "row field projection expects a row type representation")
+
+let typerep_row_type_rest label value =
+  match TypeRep.desc (as_typerep "row rest projection" value) with
+  | TypeRep.RRowType fields ->
+      let name = Symbol.text label in
+      let rec find index =
+        if index >= Array.length fields then
+          raise (Error (Printf.sprintf "row type has no field '%s'" name))
+        else if String.equal (fst fields.(index)) name then index
+        else find (index + 1)
+      in
+      let index = find 0 in
+      let remaining =
+        Array.make (Array.length fields - 1) (fst fields.(0), snd fields.(0))
+      in
+      Array.blit fields 0 remaining 0 index;
+      Array.blit fields (index + 1) remaining index (Array.length fields - index - 1);
+      VTypeRep (TypeRep.row_type remaining)
+  | _ -> raise (Error "row rest projection expects a row type representation")
+
+let typerep_row_proto_remove proto row =
+  let proto = as_typerep "protocol row removal" proto in
+  let row = as_typerep "protocol row removal" row in
+  match TypeRep.desc row with
+  | TypeRep.RRowProto elements ->
+      let key = TypeRep.id proto in
+      let rec find index =
+        if index >= Array.length elements then
+          raise
+            (Error (Printf.sprintf "protocol row has no entry for %s" (TypeRep.show proto))
+            )
+        else if TypeRep.id elements.(index) = key then index
+        else find (index + 1)
+      in
+      let index = find 0 in
+      let remaining = Array.make (Array.length elements - 1) elements.(0) in
+      Array.blit elements 0 remaining 0 index;
+      Array.blit elements (index + 1) remaining index (Array.length elements - index - 1);
+      VTypeRep (TypeRep.row_proto remaining)
+  | _ -> raise (Error "protocol row removal expects a protocol row representation")
+
+let typerep_same left right =
+  TypeRep.equal
+    (as_typerep "type representation comparison" left)
+    (as_typerep "type representation comparison" right)
+
+let any_rep value =
+  match force_lazy value with
+  | VAny { rep; _ } -> VTypeRep rep
+  | _ -> raise (Error "Any representation projection expects an Any value")
+
+let any_dicts value =
+  match force_lazy value with
+  | VAny { dicts; _ } -> VRowDict dicts
+  | _ -> raise (Error "Any dictionary projection expects an Any value")
+
+let any_payload value =
+  match force_lazy value with
+  | VAny { payload; _ } -> payload
+  | _ -> raise (Error "Any payload projection expects an Any value")
 
 (** [RowFields P r => RowFields S r]: project every slot's dictionary to superclass slot
     [index]. The mapped row dictionary itself is built lazily by its caller when it is
@@ -436,8 +821,9 @@ and show_into buffer = function
   | VFun1 _ | VFun2 _ | VFun3 _ | VFun4 _ | VFunN _ -> Buffer.add_string buffer "<fun>"
   | VDict _ -> Buffer.add_string buffer "<dict>"
   | VRowDict _ -> Buffer.add_string buffer "<rowdict>"
+  | VProtoEntry (_, entry) -> show_into buffer entry
   | VOnce _ -> Buffer.add_string buffer "<once>"
-  | VTypeRep _ -> Buffer.add_string buffer "<typerep>"
+  | VTypeRep rep -> Buffer.add_string buffer (TypeRep.show rep)
   | VAny _ -> Buffer.add_string buffer "<any>"
   | VNative _ -> Buffer.add_string buffer "<fun>"
 

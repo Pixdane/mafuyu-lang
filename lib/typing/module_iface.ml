@@ -3,6 +3,7 @@ module Names = Map.Make (String)
 type t = {
   kinds : Types.kind Names.t;
   types : Kind.type_entry Names.t;
+  persistence_nominals : Kind.nominal list;
   values : Types.t Names.t;
   methods : (Types.t * string) Names.t;
   patterns : Infer.pattern_entry Names.t;
@@ -77,10 +78,16 @@ let create ~kinds ~types ~values ~patterns ~traits ~instances =
   let export =
     if Hashtbl.length views = 0 then Fun.id else Types.map_constructors export_info
   in
+  let export_params =
+    List.map (fun (binder : Types.binder) ->
+        { binder with proto_lacks = List.map export binder.proto_lacks }
+    )
+  in
   let export_nominal (nominal : Kind.nominal) =
     {
       nominal with
       info = export_info nominal.info;
+      parameters = export_params nominal.parameters;
       constructors =
         List.map
           (fun (name, (ctor : Kind.constructor)) ->
@@ -91,7 +98,9 @@ let create ~kinds ~types ~values ~patterns ~traits ~instances =
           nominal.constructors;
       fields = List.map (fun (name, scheme) -> (name, export scheme)) nominal.fields;
       newtype_rhs =
-        Option.map (fun (params, rhs) -> (params, export rhs)) nominal.newtype_rhs;
+        Option.map
+          (fun (params, rhs) -> (export_params params, export rhs))
+          nominal.newtype_rhs;
     }
   in
   let kinds =
@@ -101,40 +110,56 @@ let create ~kinds ~types ~values ~patterns ~traits ~instances =
       )
       Names.empty kinds
   in
-  let types, constructors =
+  let types, constructors, persistence_nominals =
     List.fold_left
-      (fun (entries, constructors) (declaration : Kind.declaration) ->
-        match declaration.visibility with
-        | Core_ast.Private -> (entries, constructors)
-        | Core_ast.Public | Core_ast.Public_opaque ->
-            let entry, constructors =
-              match declaration.entry with
-              | Kind.Nominal nominal when declaration.visibility = Core_ast.Public_opaque
-                ->
-                  ( Kind.Nominal
-                      {
-                        nominal with
-                        info = export_info nominal.info;
-                        layout = Kind.Abstract;
-                        constructors = [];
-                        fields = [];
-                        newtype_rhs = None;
-                      },
-                    constructors
-                  )
-              | Kind.Nominal nominal ->
-                  let nominal = export_nominal nominal in
-                  ( Kind.Nominal nominal,
-                    List.fold_left
-                      (fun map (name, item) -> Names.add name item map)
-                      constructors nominal.constructors
-                  )
-              | Kind.Alias alias ->
-                  (Kind.Alias { alias with body = export alias.body }, constructors)
+      (fun (entries, constructors, persistence_nominals) (declaration : Kind.declaration)
+         ->
+        match (declaration.visibility, declaration.entry) with
+        | Core_ast.Private, Kind.Nominal nominal ->
+            (* Private types may occur inside a public type's persisted payload. Keep
+               proof metadata by stamp, without creating any public name for it. *)
+            (entries, constructors, export_nominal nominal :: persistence_nominals)
+        | Core_ast.Private, Kind.Alias _ -> (entries, constructors, persistence_nominals)
+        | Core_ast.Public_opaque, Kind.Nominal nominal ->
+            let nominal =
+              {
+                nominal with
+                info = export_info nominal.info;
+                parameters = export_params nominal.parameters;
+                layout = Kind.Abstract;
+                constructors = [];
+                fields = [];
+                newtype_rhs = None;
+              }
             in
-            (Names.add declaration.name entry entries, constructors)
+            ( Names.add declaration.name (Kind.Nominal nominal) entries,
+              constructors,
+              nominal :: persistence_nominals
+            )
+        | _, Kind.Nominal nominal ->
+            let nominal = export_nominal nominal in
+            let constructors =
+              List.fold_left
+                (fun map (name, item) -> Names.add name item map)
+                constructors nominal.constructors
+            in
+            ( Names.add declaration.name (Kind.Nominal nominal) entries,
+              constructors,
+              nominal :: persistence_nominals
+            )
+        | _, Kind.Alias alias ->
+            let entry =
+              Kind.Alias
+                {
+                  alias with
+                  params = export_params alias.params;
+                  body = export alias.body;
+                }
+            in
+            (Names.add declaration.name entry entries, constructors, persistence_nominals)
       )
-      (Names.empty, Names.empty) types
+      (Names.empty, Names.empty, [])
+      types
   in
   let traits = List.map (Trait_check.map_trait_types export) traits in
   let methods =
@@ -147,6 +172,7 @@ let create ~kinds ~types ~values ~patterns ~traits ~instances =
   {
     kinds;
     types;
+    persistence_nominals;
     constructors;
     methods;
     values = Names.of_list (List.map (fun (name, typ) -> (name, export typ)) values);
@@ -164,6 +190,7 @@ let create ~kinds ~types ~values ~patterns ~traits ~instances =
 
 let find_kind t name = Names.find_opt name t.kinds
 let find_type t name = Names.find_opt name t.types
+let persistence_nominals t = t.persistence_nominals
 
 let find_value_target t name =
   match Names.find_opt name t.values with

@@ -68,7 +68,7 @@ let rec arrow_arity = function
 
 let rec occurs_binder binder_id t =
   match repr t with
-  | TVar _ | TCon _ | TRow_empty -> false
+  | TVar _ | TCon _ | TRow_empty | TTraits_empty -> false
   | TBound binder -> binder.binder_id = binder_id
   | TSkolem (binder, _) -> binder.binder_id = binder_id
   | TApp (head, argument) ->
@@ -85,6 +85,8 @@ let rec occurs_binder binder_id t =
       || occurs_binder binder_id body
   | TRow_extend (_, field, rest) ->
       occurs_binder binder_id field || occurs_binder binder_id rest
+  | TTraits_extend (member, rest) ->
+      occurs_binder binder_id member || occurs_binder binder_id rest
 
 and occurs_constraint binder_id = function
   | CPred predicate -> occurs_binder binder_id predicate
@@ -204,7 +206,10 @@ let referenced_stamps _newtype (type_ : t) =
     | TRow_extend (_, field, rest) ->
         go field;
         go rest
-    | TVar _ | TBound _ | TSkolem _ | TRow_empty -> ()
+    | TTraits_extend (member, rest) ->
+        go member;
+        go rest
+    | TVar _ | TBound _ | TSkolem _ | TRow_empty | TTraits_empty -> ()
   in
   go type_;
   List.rev !found
@@ -222,7 +227,9 @@ let rec has_nested_quantifier t =
   | TTuple elements -> List.exists has_nested_quantifier elements
   | TRow_extend (_, field, rest) ->
       has_nested_quantifier field || has_nested_quantifier rest
-  | TVar _ | TBound _ | TSkolem _ | TCon _ | TRow_empty -> false
+  | TTraits_extend (member, rest) ->
+      has_nested_quantifier member || has_nested_quantifier rest
+  | TVar _ | TBound _ | TSkolem _ | TCon _ | TRow_empty | TTraits_empty -> false
 
 (* Follow the whole superclass closure under a substitution from a parent contract's
    parameters to the arguments at the use site, rejecting any [TypeRep] constraint that
@@ -387,11 +394,12 @@ let check_method_coercibility ~lookup_newtype ~newtypes_by_stamp
   List.iter
     (fun (member : Trait_check.member) ->
       let binders, _premises, body = Types.peel member.member_signature in
+      (* The rigid instantiation must inherit the binder's [proto_lacks]; a plain fresh
+         binder would silently drop the declared lacks on protocol row variables. *)
       let skolems =
         List.map
           (fun (binder : binder) ->
-            let skolem = Types.fresh_binder ~name:binder.binder_name binder.binder_kind in
-            (binder.binder_id, TSkolem (skolem, 0))
+            (binder.binder_id, Types.skolem_from_binder ~level:0 binder)
           )
           binders
       in

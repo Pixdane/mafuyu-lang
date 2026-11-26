@@ -82,6 +82,9 @@ builtin val bool_to_string : Bool -> String = "%bool_to_string"
 builtin val str_concat : String -> String -> String = "%str_concat"
 builtin val str_eq : String -> String -> Bool = "%str_eq"
 builtin val str_cmp : String -> String -> Int = "%str_cmp"
+builtin val type_id_eq : TypeId -> TypeId -> Bool = "%type_id_eq"
+builtin val type_id_cmp : TypeId -> TypeId -> Int = "%type_id_cmp"
+builtin val type_id_show : TypeId -> String = "%type_id_show"
 
 builtin val rec_eq :
   forall (r : Row). (RowFields Eq r) => Rec r -> Rec r -> Bool = "%rec_eq"
@@ -130,6 +133,12 @@ impl Show Int = { show = fun value -> int_to_string value }
 impl Eq String = { eq = fun left right -> str_eq left right }
 impl Ord String = { compare = fun left right -> ordering_of_sign (str_cmp left right) }
 impl Show String = { show = fun text -> text }
+
+impl Eq TypeId = { eq = type_id_eq }
+impl Ord TypeId = {
+  compare = fun left right -> ordering_of_sign (type_id_cmp left right)
+}
+impl Show TypeId = { show = type_id_show }
 
 impl (Eq a) => Eq (Option a) = {
   eq =

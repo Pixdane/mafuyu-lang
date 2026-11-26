@@ -32,7 +32,15 @@ type constructor = {
   erased : bool;
 }
 
-type test = Literal_is of Core_ast.literal | Tag_is of int | Poly_is of Symbol.t
+type test =
+  | Literal_is of Core_ast.literal
+  | Tag_is of int
+  | Poly_is of Symbol.t
+  | Typerep_is_con of int
+    (* Zero-argument leaf type by stamp; the printed name is irrelevant to identity. *)
+  | Typerep_is_app
+  | Typerep_is_row_type of Symbol.t list
+(* Exact canonical field-label sequence of a closed [Row RType]. *)
 
 type projection =
   | Tuple_item of int
@@ -41,8 +49,21 @@ type projection =
   | Payload
   | Row_rest of Symbol.t list
   | Peel of Symbol.t
+  | Typerep_app_fun
+  | Typerep_app_arg
+  | Typerep_row_item of int
+    (* [RRowType]: the field's type rep; [RRowProto]: the protocol rep, both by the
+         canonical row index. *)
+  | Typerep_row_type_field of Symbol.t
+  | Typerep_row_type_rest of Symbol.t
+  | Any_rep
+  | Any_dicts
+  | Any_payload
+  | Typerep_row_proto_remove of expr
+(* Protocol witness. Used as [Project (Typerep_row_proto_remove witness, row)]:
+         the witness is evaluated first, then the row it is removed from. *)
 
-type expr = { node : node; span : Span.t }
+and expr = { node : node; span : Span.t }
 
 and node =
   | Var of variable
@@ -74,6 +95,23 @@ and node =
   | Row_dict_super of expr * int
   | Row_dict_field of Symbol.t * expr
   | Row_dict_rest of Symbol.t * expr
+  | Typerep_con of int * string
+    (* Nominal constructor: [TypeRep.id] identity is the stamp; the name is display only. *)
+  | Typerep_app of expr * expr
+  | Typerep_row_type of (Symbol.t * expr) list
+    (* Closed [Row RType]; the runtime stable-sorts by UTF-8 label. *)
+  | Typerep_row_proto of expr list
+    (* Closed [Row RProto]; the runtime sorts by [id] and removes duplicates. *)
+  | Typerep_row_type_extend of Symbol.t * expr * expr
+    (* Label, field rep, tail row rep. *)
+  | Typerep_row_proto_extend of expr * expr (* Protocol rep, tail protocol row rep. *)
+  | Typerep_same of expr * expr (* Bool: identity of two closed type representations. *)
+  | Proto_dict_empty
+  | Proto_dict_extend of expr * expr * expr
+    (* Protocol rep, entry dictionary, tail protocol dictionary. *)
+  | Proto_dict_find of expr * expr
+    (* Protocol rep, protocol dictionary; the row is keyed by [TypeRep.id]. *)
+  | Proto_dict_remove of expr * expr
   | Poly of Symbol.t * expr
   | Inject of Symbol.t * expr
   | Project of projection * expr

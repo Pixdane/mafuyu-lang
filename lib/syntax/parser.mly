@@ -935,6 +935,10 @@ paren_group:
     { { pg_span = sp $startpos $endpos; pg_items = [] } }
   | LPAREN paren_items RPAREN
     { { pg_span = sp $startpos $endpos; pg_items = List.rev $2 } }
+  | LPAREN type_expr COLON kind_expr RPAREN
+    { let span = sp $startpos $endpos in
+      { pg_span = span; pg_items = [ PIt_type (at span (T_kinded ($2, $4))) ] }
+    }
 ;
 
 paren_items:

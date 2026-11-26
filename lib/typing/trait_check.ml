@@ -115,7 +115,7 @@ let rec iter_type_vars bound t f =
   | TSkolem (binder, tag) ->
       let key = V_skolem (binder.binder_id, tag) in
       if not (VarSet.mem (V_bound binder.binder_id) bound) then f key
-  | TCon _ | TRow_empty -> ()
+  | TCon _ | TRow_empty | TTraits_empty -> ()
   | TApp (head, argument) ->
       iter_type_vars bound head f;
       iter_type_vars bound argument f
@@ -129,6 +129,9 @@ let rec iter_type_vars bound t f =
       iter_type_vars bound body f
   | TRow_extend (_, field, rest) ->
       iter_type_vars bound field f;
+      iter_type_vars bound rest f
+  | TTraits_extend (member, rest) ->
+      iter_type_vars bound member f;
       iter_type_vars bound rest f
 
 and iter_constraint_vars bound f = function
@@ -185,7 +188,7 @@ let measure_add (c1, s1) (c2, s2) = (c1 + c2, s1 + s2)
 let rec measure_type t =
   match Types.repr t with
   | TVar _ | TBound _ | TSkolem _ -> (0, 1)
-  | TCon _ | TRow_empty -> (1, 1)
+  | TCon _ | TRow_empty | TTraits_empty -> (1, 1)
   | TApp (head, argument) -> measure_add (measure_type head) (measure_type argument)
   | TArrow (domain, codomain) ->
       measure_add (1, 1) (measure_add (measure_type domain) (measure_type codomain))
@@ -196,6 +199,8 @@ let rec measure_type t =
   | TForall (_, body) | TQual (_, body) -> measure_type body
   | TRow_extend (_, field, rest) ->
       measure_add (1, 1) (measure_add (measure_type field) (measure_type rest))
+  | TTraits_extend (member, rest) ->
+      measure_add (1, 1) (measure_add (measure_type member) (measure_type rest))
 
 let measure_lt (c1, s1) (c2, s2) = c1 < c2 || (c1 = c2 && s1 < s2)
 let measure_le (c1, s1) (c2, s2) = c1 <= c2 && s1 <= s2
@@ -304,8 +309,12 @@ and expand_row_fields predicate row acc =
 
 and expand_impls value row acc =
   match Types.repr row with
-  | TRow_empty -> acc
+  | TRow_empty | TTraits_empty -> acc
   | TRow_extend (_, predicate, rest) ->
+      let applied = Types.application predicate [ value ] in
+      let acc = expand_predicate applied acc in
+      expand_impls value rest acc
+  | TTraits_extend (predicate, rest) ->
       let applied = Types.application predicate [ value ] in
       let acc = expand_predicate applied acc in
       expand_impls value rest acc
@@ -320,6 +329,7 @@ and expand_type_rep value acc =
     | TTuple elements -> List.concat_map components elements
     | TForall (_, body) | TQual (_, body) -> components body
     | TRow_extend (_, field, rest) -> components field @ components rest
+    | TTraits_extend (member, rest) -> components member @ components rest
     | _ -> [ t ]
   in
   let parts =
@@ -602,7 +612,10 @@ and check_signature_type ~traits ~span ~purity ~available ~top t =
   | TRow_extend (_, field, rest) ->
       check_signature_type ~traits ~span ~purity ~available ~top:false field;
       check_signature_type ~traits ~span ~purity ~available ~top:false rest
-  | TVar _ | TBound _ | TSkolem _ | TCon _ | TRow_empty -> ()
+  | TTraits_extend (member, rest) ->
+      check_signature_type ~traits ~span ~purity ~available ~top:false member;
+      check_signature_type ~traits ~span ~purity ~available ~top:false rest
+  | TVar _ | TBound _ | TSkolem _ | TCon _ | TRow_empty | TTraits_empty -> ()
 
 (** Validate a resolved signature. [purity] may be disabled by the driver for the
     outermost qualifier of a GADT constructor head; nested qualifiers (for example in
@@ -848,7 +861,10 @@ let check_default_cycle ~span trait provided =
 (* [Kind.instance_signature] records every free instance variable in [binders] with
    [TBound] occurrences in the head and premises.  Quantifying the head over those
    binders and instantiating it therefore yields a copy whose variables are fresh
-   metavariables, without touching the recorded instance. *)
+   metavariables, without touching the recorded instance.  [Types.instantiate] creates
+   each fresh variable through [fresh_from_binder], so a quantified row variable's
+   [proto_lacks] (the declaration-time [lacks_given] set) carries into the probe and the
+   Gaster–Jones rigid-row guards see it. *)
 let freshened_head (instance : instance_info) =
   Types.instantiate ~level:0 (Types.TForall (instance.binders, instance.head))
 
@@ -1175,7 +1191,10 @@ let check_minimal_visibility ~span (trait : trait_info) (instance : instance_inf
       | TRow_extend (_, field, rest) ->
           check_type field;
           check_type rest
-      | TVar _ | TBound _ | TSkolem _ | TRow_empty -> ()
+      | TTraits_extend (member, rest) ->
+          check_type member;
+          check_type rest
+      | TVar _ | TBound _ | TSkolem _ | TRow_empty | TTraits_empty -> ()
     in
     List.iter check_type (instance_arguments instance)
   end

@@ -46,6 +46,7 @@ and type_node =
   | T_forall of qvar list * typ
   | T_qualified of constraint_ list * typ
   | T_row of row_items * typ option
+  | T_kinded of typ * kind
 
 and row_items = Row_fields of (name * typ) list | Row_traits of typ list
 and constraint_ = constraint_node located

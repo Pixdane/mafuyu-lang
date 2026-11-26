@@ -36,6 +36,8 @@ type env = {
   scope : string -> scope;
   nominal : int -> nominal option;
   definition : D.global -> definition;
+  promoted : Types.kind -> Types.tcon_info list;
+      (** Closed [KUser] constructor heads for type-pattern exhaustiveness. *)
 }
 
 exception Error of Diagnostic.t
@@ -142,19 +144,24 @@ let constructor_stamp constructor = (constructor_owner constructor).Types.stamp
     and of the branch currently being checked. *)
 let clone_for_check ty =
   let mapping = Hashtbl.create 16 in
-  let find_or_add key kind =
+  let find_or_add key kind lacks =
     match Hashtbl.find_opt mapping key with
     | Some cloned -> cloned
     | None ->
         let cloned = Types.fresh ~level:0 kind in
+        ( match cloned with
+        | Types.TVar cell when lacks <> [] -> Types.set_proto_lacks cell lacks
+        | _ -> ()
+        );
         Hashtbl.add mapping key cloned;
         cloned
   in
   let rec go ty =
     match Types.repr ty with
-    | Types.TVar cell -> find_or_add (0, cell.id) cell.kind
-    | Types.TSkolem (binder, _) -> find_or_add (1, binder.binder_id) binder.binder_kind
-    | Types.TBound _ | Types.TCon _ | Types.TRow_empty -> ty
+    | Types.TVar cell -> find_or_add (0, cell.id) cell.kind cell.proto_lacks
+    | Types.TSkolem (binder, _) ->
+        find_or_add (1, binder.binder_id) binder.binder_kind binder.proto_lacks
+    | Types.TBound _ | Types.TCon _ | Types.TRow_empty | Types.TTraits_empty -> ty
     | Types.TApp (head, argument) -> Types.TApp (go head, go argument)
     | Types.TArrow (domain, codomain) -> Types.TArrow (go domain, go codomain)
     | Types.TTuple elements -> Types.TTuple (List.map go elements)
@@ -163,6 +170,7 @@ let clone_for_check ty =
         Types.TQual (List.map (Types.map_constraint_types go) constraints, go body)
     | Types.TRow_extend (label, field, rest) ->
         Types.TRow_extend (label, go field, go rest)
+    | Types.TTraits_extend (protocol, rest) -> Types.TTraits_extend (go protocol, go rest)
   in
   go ty
 
@@ -259,6 +267,14 @@ and rp_node =
       arg_types : Types.t list;
     }
   | R_hidden of rp
+  | R_reflect of {
+      matched : Types.t;
+      kind : Types.kind;
+      subject : Types.kind option;
+      evidence : (int * Types.t) list;
+    }  (** First-order reflected type pattern over a [TypeId] scrutinee. *)
+  | R_any of { rep : int; dicts : int; payload : rp }
+      (** [Any (type t, payload)] unpacking pattern. *)
 
 let rp span typ node = { rnode = node; rtyp = typ; rspan = span }
 
@@ -325,6 +341,8 @@ and opaque_pattern env scope depth (pattern : Typed_ast.pattern) =
   | Typed_ast.P_record fields ->
       List.exists (fun (_, inner) -> opaque_pattern env scope depth inner) fields
   | Typed_ast.P_evidence (_, inner) -> opaque_pattern env scope depth inner
+  | Typed_ast.P_reflect _ -> false
+  | Typed_ast.P_any any -> opaque_pattern env scope depth any.Typed_ast.any_payload
   | Typed_ast.P_row_record (fields, tail) ->
       List.exists (fun (_, inner) -> opaque_pattern env scope depth inner) fields
       || Option.fold ~none:false ~some:recurse tail
@@ -374,7 +392,27 @@ let rec resolve_pattern env ~subst ~module_name (pattern : Typed_ast.pattern) =
     )
   | Typed_ast.P_literal literal -> rp pattern.span typ (R_lit literal)
   | Typed_ast.P_annot (inner, _) -> resolve_pattern env ~subst ~module_name inner
-  | Typed_ast.P_type _ -> error pattern.span "type patterns are not part of Phase 1b"
+  | Typed_ast.P_type _ ->
+      error pattern.span "a type pattern is only valid in a TypeId match"
+  | Typed_ast.P_reflect reflect ->
+      rp pattern.span typ
+        (R_reflect
+           {
+             matched = reflect.Typed_ast.reflect_typ;
+             kind = reflect.Typed_ast.reflect_kind;
+             subject = reflect.Typed_ast.reflect_subject;
+             evidence = reflect.Typed_ast.reflect_evidence;
+           }
+        )
+  | Typed_ast.P_any any ->
+      rp pattern.span typ
+        (R_any
+           {
+             rep = any.Typed_ast.any_rep;
+             dicts = any.Typed_ast.any_dicts;
+             payload = here any.Typed_ast.any_payload;
+           }
+        )
   | Typed_ast.P_tuple patterns -> rp pattern.span typ (R_tuple (List.map here patterns))
   | Typed_ast.P_record fields ->
       rp pattern.span typ
@@ -574,6 +612,7 @@ and to_np env pattern =
   | R_view { partial = true; _ } -> opaque_np typ
   | R_view { global; partial = false; params; arg_types; _ } ->
       { np_node = N_view (global, arg_types, List.map (to_np env) params); np_typ = typ }
+  | R_reflect _ | R_any _ -> opaque_np typ
 
 (* ------------------------------------------------------------------ *)
 (* Type domains and inhabitedness                                      *)
@@ -626,7 +665,7 @@ let rec inhabited env depth ty =
     | Types.TArrow _ -> true
     | Types.TTuple elements -> List.for_all (inhabited env (depth + 1)) elements
     | Types.TForall (_, body) | Types.TQual (_, body) -> inhabited env (depth + 1) body
-    | Types.TRow_empty -> true
+    | Types.TRow_empty | Types.TTraits_empty | Types.TTraits_extend _ -> true
     | Types.TRow_extend (_, field, rest) ->
         inhabited env (depth + 1) field && inhabited env (depth + 1) rest
     | Types.TCon _ | Types.TApp _ -> (
@@ -1193,6 +1232,211 @@ let row_rest_path labels path =
   in
   combine labels path
 
+(* ------------------------------------------------------------------ *)
+(* Reflected type patterns                                             *)
+(* ------------------------------------------------------------------ *)
+
+(** Deterministic shape of a reflected pattern. Leaves are either a runtime type
+    representation (closed subterm) or a branch binder that receives a projected
+    [VTypeRep]. *)
+type reflect_shape =
+  | S_rep of D.expr
+  | S_app of reflect_shape * reflect_shape
+  | S_skolem of Types.binder
+  | S_row of (Symbol.t * reflect_shape) list
+
+let rec reflect_rep span (typ : Types.t) : D.expr option =
+  let at node = D.at span node in
+  match Types.repr typ with
+  | Types.TCon info ->
+      let stamp, name = Reflection.identity info in
+      Some (at (D.Typerep_con (stamp, name)))
+  | Types.TApp (head, argument) -> (
+      match (reflect_rep span head, reflect_rep span argument) with
+      | Some head, Some argument -> Some (at (D.Typerep_app (head, argument)))
+      | _ -> None
+    )
+  | Types.TArrow (domain, codomain) -> (
+      let arrow_stamp, arrow_name = Reflection.arrow in
+      let arrow = at (D.Typerep_con (arrow_stamp, arrow_name)) in
+      match (reflect_rep span domain, reflect_rep span codomain) with
+      | Some domain, Some codomain ->
+          Some (at (D.Typerep_app (at (D.Typerep_app (arrow, domain)), codomain)))
+      | _ -> None
+    )
+  | Types.TTuple members ->
+      let tuple_stamp, tuple_name = Reflection.tuple (List.length members) in
+      let tuple = at (D.Typerep_con (tuple_stamp, tuple_name)) in
+      let rec apply head = function
+        | [] -> Some head
+        | member :: rest -> (
+            match reflect_rep span member with
+            | Some member -> apply (at (D.Typerep_app (head, member))) rest
+            | None -> None
+          )
+      in
+      apply tuple members
+  | Types.TRow_empty -> Some (at (D.Typerep_row_type []))
+  | Types.TRow_extend _ -> (
+      let rec fields acc row =
+        match Types.repr row with
+        | Types.TRow_extend (label, field, rest) -> fields ((label, field) :: acc) rest
+        | Types.TRow_empty -> Some (List.rev acc)
+        | _ -> None
+      in
+      match fields [] typ with
+      | Some fields ->
+          let rec build acc = function
+            | [] -> Some (List.rev acc)
+            | (label, field) :: rest -> (
+                match reflect_rep span field with
+                | Some field -> build ((label, field) :: acc) rest
+                | None -> None
+              )
+          in
+          Option.map (fun fields -> at (D.Typerep_row_type fields)) (build [] fields)
+      | None -> None
+    )
+  | Types.TTraits_empty -> Some (at (D.Typerep_row_proto []))
+  | Types.TTraits_extend _ ->
+      let members, tail = Types.trait_spine typ in
+      if not (match Types.repr tail with Types.TTraits_empty -> true | _ -> false) then
+        None
+      else
+        let rec build acc = function
+          | [] -> Some (List.rev acc)
+          | member :: rest -> (
+              match reflect_rep span member with
+              | Some member -> build (member :: acc) rest
+              | None -> None
+            )
+        in
+        Option.map (fun members -> at (D.Typerep_row_proto members)) (build [] members)
+  | Types.TVar _ | Types.TBound _ | Types.TSkolem _ | Types.TForall _ | Types.TQual _ ->
+      None
+
+let rec reflect_shape_of span (typ : Types.t) : reflect_shape =
+  let skolem binder = S_skolem binder in
+  match Types.repr typ with
+  | Types.TSkolem (binder, _) -> skolem binder
+  | Types.TBound binder -> skolem binder
+  | Types.TVar _ -> invalid_arg "Pattern: unresolved metavariable in a reflected pattern"
+  | Types.TApp (head, argument) ->
+      S_app (reflect_shape_of span head, reflect_shape_of span argument)
+  | Types.TArrow (domain, codomain) ->
+      let arrow_stamp, arrow_name = Reflection.arrow in
+      S_app
+        ( S_app
+            ( S_rep (D.at span (D.Typerep_con (arrow_stamp, arrow_name))),
+              reflect_shape_of span domain
+            ),
+          reflect_shape_of span codomain
+        )
+  | Types.TTuple members ->
+      let tuple_stamp, tuple_name = Reflection.tuple (List.length members) in
+      let tuple = S_rep (D.at span (D.Typerep_con (tuple_stamp, tuple_name))) in
+      List.fold_left
+        (fun head member -> S_app (head, reflect_shape_of span member))
+        tuple members
+  | Types.TRow_empty -> (
+      match reflect_rep span typ with
+      | Some rep -> S_rep rep
+      | None -> invalid_arg "Pattern: empty row representation"
+    )
+  | Types.TRow_extend _ ->
+      let rec fields acc row =
+        match Types.repr row with
+        | Types.TRow_extend (label, field, rest) -> fields ((label, field) :: acc) rest
+        | Types.TRow_empty -> List.rev acc
+        | _ -> invalid_arg "Pattern: open row in a reflected pattern"
+      in
+      S_row
+        (List.map
+           (fun (label, field) -> (label, reflect_shape_of span field))
+           (fields [] typ)
+        )
+  | Types.TTraits_empty -> (
+      match reflect_rep span typ with
+      | Some rep -> S_rep rep
+      | None -> invalid_arg "Pattern: empty protocol row representation"
+    )
+  | Types.TTraits_extend _ -> (
+      match reflect_rep span typ with
+      | Some rep -> S_rep rep
+      | None -> invalid_arg "Pattern: open protocol row in a reflected type pattern"
+    )
+  | Types.TCon _ -> (
+      match reflect_rep span typ with
+      | Some rep -> S_rep rep
+      | None -> invalid_arg "Pattern: unrepresentable reflected constructor"
+    )
+  | Types.TForall _ | Types.TQual _ ->
+      invalid_arg "Pattern: quantified type in a reflected pattern"
+
+let rec compile_reflect_shape decision locals access shape evidence k fail =
+  match shape with
+  | S_rep rep ->
+      let span = rep.D.span in
+      D.at span (D.If (D.at span (D.Typerep_same (access, rep)), k locals, fail))
+  | S_skolem binder -> (
+      let evidence =
+        List.find_opt
+          (fun (_, typ) ->
+            match Types.repr typ with
+            | Types.TSkolem (other, _) -> other.Types.binder_id = binder.Types.binder_id
+            | _ -> false
+          )
+          evidence
+      in
+      match evidence with
+      | Some (id, _) -> (
+          match List.assoc_opt (evidence_key id) locals with
+          | Some local ->
+              D.at access.D.span
+                (D.If
+                   ( D.at access.D.span
+                       (D.Typerep_same (access, D.at access.D.span (D.Var (D.Local local)))
+                       ),
+                     k locals,
+                     fail
+                   )
+                )
+          | None ->
+              let local = fresh decision.ids in
+              D.at access.D.span
+                (D.Let (local, access, k ((evidence_key id, local) :: locals)))
+        )
+      | None -> k locals
+    )
+  | S_app (head, argument) ->
+      let span = access.D.span in
+      let then_ =
+        compile_reflect_shape decision locals
+          (D.at span (D.Project (D.Typerep_app_fun, access)))
+          head evidence
+          (fun locals ->
+            compile_reflect_shape decision locals
+              (D.at span (D.Project (D.Typerep_app_arg, access)))
+              argument evidence k fail
+          )
+          fail
+      in
+      D.at span (D.Test (D.Typerep_is_app, access, then_, fail))
+  | S_row fields ->
+      let span = access.D.span in
+      let labels = List.map fst fields in
+      let labels = List.sort Symbol.compare labels in
+      let rec go locals = function
+        | [] -> k locals
+        | (label, field) :: rest ->
+            compile_reflect_shape decision locals
+              (D.at span (D.Project (D.Typerep_row_type_field label, access)))
+              field evidence
+              (fun locals -> go locals rest)
+              fail
+      in
+      D.at span (D.Test (D.Typerep_is_row_type labels, access, go locals fields, fail))
+
 let rec compile_rp env decision locals access path rp k fail =
   let at node = D.at rp.rspan node in
   match rp.rnode with
@@ -1340,6 +1584,26 @@ let rec compile_rp env decision locals access path rp k fail =
         at (D.Test (D.Tag_is (option_some_tag env), option_access, success, fail))
       in
       at (D.Let (option_local, call, test))
+  | R_reflect { matched; evidence; _ } ->
+      let shape = reflect_shape_of rp.rspan matched in
+      compile_reflect_shape decision locals access shape evidence k fail
+  | R_any { rep; dicts; payload } ->
+      let rep_local = fresh decision.ids in
+      let dicts_local = fresh decision.ids in
+      let locals =
+        (evidence_key rep, rep_local) :: (evidence_key dicts, dicts_local) :: locals
+      in
+      let payload_access = at (D.Project (D.Any_payload, access)) in
+      let body =
+        compile_rp env decision locals payload_access (P_payload :: path) payload k fail
+      in
+      at
+        (D.Let
+           ( rep_local,
+             at (D.Project (D.Any_rep, access)),
+             at (D.Let (dicts_local, at (D.Project (D.Any_dicts, access)), body))
+           )
+        )
 
 and compile_fields env decision locals access path span ~scoped fields k fail =
   let rec go previous locals = function
@@ -1391,6 +1655,257 @@ let check_redundancy env root_type resolved rows =
       previous := row :: !previous
     )
     resolved rows
+
+(* ------------------------------------------------------------------ *)
+(* TypeId reflection and Any coverage                                  *)
+(* ------------------------------------------------------------------ *)
+
+let is_type_id_type (typ : Types.t) =
+  match Types.repr typ with Types.TCon info -> Types.is_core "TypeId" info | _ -> false
+
+let any_row_of (typ : Types.t) =
+  match Types.repr typ with
+  | Types.TApp (head, row) -> (
+      match Types.repr head with
+      | Types.TCon info when Types.is_core "Any" info -> Some row
+      | _ -> None
+    )
+  | _ -> None
+
+type type_pat = TP_any | TP_con of Types.tcon_info * type_pat list | TP_other
+
+let rec type_pat_of_type (typ : Types.t) =
+  match Types.repr typ with
+  | Types.TSkolem _ | Types.TBound _ | Types.TVar _ -> TP_any
+  | Types.TCon info -> TP_con (info, [])
+  | Types.TApp _ -> (
+      let head, arguments = Types.spine typ in
+      match Types.repr head with
+      | Types.TCon info -> TP_con (info, List.map type_pat_of_type arguments)
+      | _ -> TP_any
+    )
+  | Types.TArrow _ | Types.TTuple _ | Types.TRow_empty | Types.TRow_extend _
+  | Types.TTraits_empty | Types.TTraits_extend _ | Types.TForall _ | Types.TQual _ ->
+      TP_other
+
+let reflect_coverage_pattern typ =
+  let seen = Hashtbl.create 4 in
+  let rec linear typ =
+    match Types.repr typ with
+    | Types.TSkolem (binder, _) | Types.TBound binder ->
+        if Hashtbl.mem seen binder.binder_id then false
+        else (
+          Hashtbl.add seen binder.binder_id ();
+          true
+        )
+    | Types.TApp (a, b)
+    | Types.TArrow (a, b)
+    | Types.TRow_extend (_, a, b)
+    | Types.TTraits_extend (a, b) ->
+        linear a && linear b
+    | Types.TTuple types -> List.for_all linear types
+    | Types.TVar _ | Types.TForall _ | Types.TQual _ | Types.TCon _ | Types.TRow_empty
+    | Types.TTraits_empty ->
+        true
+  in
+  if linear typ then type_pat_of_type typ else TP_other
+
+type type_witness = W_any | W_con of Types.tcon_info * type_witness list
+
+let rec kind_arrows acc kind =
+  match kind with
+  | Types.KArrow (argument, result) -> kind_arrows (argument :: acc) result
+  | result -> (List.rev acc, result)
+
+(** Specialize a whole matrix row at once, preserving correlations between arguments.
+    Querying with a wildcard checks exhaustiveness; querying with the next pattern checks
+    whether it covers anything new. *)
+let rec type_pat_uncovered env kinds matrix query =
+  if matrix = [] then Some (List.map (fun _ -> W_any) query)
+  else
+    match (kinds, query) with
+    | [], [] -> None
+    | kind :: rest_kinds, head :: rest_query -> (
+        let specialize (constructor : Types.tcon_info) argument_kinds arguments =
+          let arity = List.length arguments in
+          let specialized =
+            List.filter_map
+              (function
+                | TP_any :: rest -> Some (List.init arity (fun _ -> TP_any) @ rest)
+                | TP_con (info, arguments) :: rest
+                  when info.stamp = constructor.stamp && List.length arguments = arity ->
+                    Some (arguments @ rest)
+                | _ -> None
+                )
+              matrix
+          in
+          let rec split count acc values =
+            if count = 0 then (List.rev acc, values)
+            else
+              match values with
+              | value :: values -> split (count - 1) (value :: acc) values
+              | [] -> (List.rev acc, [])
+          in
+          Option.map
+            (fun witness ->
+              let arguments, rest = split arity [] witness in
+              W_con (constructor, arguments) :: rest
+            )
+            (type_pat_uncovered env (argument_kinds @ rest_kinds) specialized
+               (arguments @ rest_query)
+            )
+        in
+        match head with
+        | TP_con (constructor, arguments) ->
+            let kinds, _ = kind_arrows [] constructor.kind in
+            specialize constructor (List.take (List.length arguments) kinds) arguments
+        | TP_any | TP_other -> (
+            let defaults =
+              List.filter_map (function TP_any :: rest -> Some rest | _ -> None) matrix
+            in
+            match type_pat_uncovered env rest_kinds defaults rest_query with
+            | None -> None
+            | Some missing -> (
+                match (kind, head) with
+                | Types.KUser _, TP_any -> (
+                    match env.promoted kind with
+                    | [] -> Some (W_any :: missing)
+                    | constructors -> (
+                        let present (constructor : Types.tcon_info) =
+                          List.exists
+                            (function
+                              | TP_con (info, _) :: _ -> info.stamp = constructor.stamp
+                              | _ -> false
+                              )
+                            matrix
+                        in
+                        let arguments (constructor : Types.tcon_info) =
+                          let kinds, _ = kind_arrows [] constructor.kind in
+                          (kinds, List.map (fun _ -> TP_any) kinds)
+                        in
+                        match List.find_opt (fun c -> not (present c)) constructors with
+                        | Some constructor ->
+                            let kinds, _ = arguments constructor in
+                            Some
+                              (W_con (constructor, List.map (fun _ -> W_any) kinds)
+                              :: missing
+                              )
+                        | None ->
+                            List.find_map
+                              (fun constructor ->
+                                let kinds, pats = arguments constructor in
+                                specialize constructor kinds pats
+                              )
+                              constructors
+                      )
+                  )
+                | _ -> Some (W_any :: missing)
+              )
+          )
+      )
+    | _ -> invalid_arg "Pattern: type-pattern query/kind arity mismatch"
+
+let rec type_witness_text = function
+  | W_any -> "_"
+  | W_con (info, []) -> info.Types.name
+  | W_con (info, arguments) ->
+      info.Types.name ^ " "
+      ^ String.concat " "
+          (List.map
+             (fun argument ->
+               match argument with
+               | W_any -> "_"
+               | _ -> "(" ^ type_witness_text argument ^ ")"
+             )
+             arguments
+          )
+
+let rp_irrefutable (pattern : rp) =
+  match pattern.rnode with
+  | R_wild | R_var _ -> true
+  | R_reflect { matched; subject; _ } -> (
+      match (subject, Types.repr matched) with
+      | Some _, (Types.TSkolem _ | Types.TBound _) -> true
+      | _ -> false
+    )
+  | R_any _ | R_lit _ | R_ctor _ | R_tuple _ | R_record _ | R_row _ | R_variant _
+  | R_peel _ | R_view _ | R_hidden _ ->
+      false
+
+let rec rp_payload_irrefutable (pattern : rp) =
+  match pattern.rnode with
+  | R_wild | R_var _ -> true
+  | R_hidden inner -> rp_payload_irrefutable inner
+  | R_tuple members -> List.for_all rp_payload_irrefutable members
+  | R_record fields ->
+      List.for_all (fun (_, member) -> rp_payload_irrefutable member) fields
+  | R_row (fields, tail) -> (
+      List.for_all (fun (_, member) -> rp_payload_irrefutable member) fields
+      && match tail with None -> true | Some tail -> rp_payload_irrefutable tail
+    )
+  | R_lit _ | R_ctor _ | R_variant _ | R_peel _ | R_view _ | R_reflect _ | R_any _ ->
+      false
+
+let any_irrefutable (pattern : rp) =
+  match pattern.rnode with
+  | R_wild | R_var _ -> true
+  | R_any { payload; _ } -> rp_payload_irrefutable payload
+  | _ -> false
+
+let closed_type_uncovered env kind matrix =
+  match kind with
+  | Some (Types.KUser _ as kind) -> type_pat_uncovered env [ kind ] matrix [ TP_any ]
+  | _ -> Some [ W_any ]
+
+let check_reflect_coverage env span resolved =
+  let rec check kind matrix complete = function
+    | [] -> (
+        if not complete then
+          match kind with
+          | Some (Types.KUser _ as kind) -> (
+              match closed_type_uncovered env (Some kind) matrix with
+              | None -> ()
+              | Some witness ->
+                  let witness =
+                    match witness with
+                    | witness :: _ -> type_witness_text witness
+                    | [] -> "_"
+                  in
+                  error span "non-exhaustive type match; missing pattern: type %s" witness
+            )
+          | _ -> error span "non-exhaustive match on TypeId; add a _ fallback branch"
+      )
+    | (pattern : rp) :: rest -> (
+        if complete then error pattern.rspan "this match branch is unreachable";
+        if rp_irrefutable pattern then (
+          if closed_type_uncovered env kind matrix = None then
+            error pattern.rspan "this match branch is unreachable";
+          check kind matrix true rest
+        )
+        else
+          match pattern.rnode with
+          | R_reflect { matched; kind; subject; _ } ->
+              let query = reflect_coverage_pattern matched in
+              if type_pat_uncovered env [ kind ] matrix [ query ] = None then
+                error pattern.rspan "this match branch is unreachable";
+              check subject ([ query ] :: matrix) false rest
+          | _ ->
+              error pattern.rspan
+                "only type patterns, wildcards or variables can match a TypeId"
+      )
+  in
+  check None [] false resolved
+
+let check_any_coverage span resolved =
+  let complete = ref false in
+  List.iter
+    (fun (pattern : rp) ->
+      if !complete then error pattern.rspan "this match branch is unreachable";
+      if any_irrefutable pattern then complete := true
+    )
+    resolved;
+  if not !complete then
+    error span "non-exhaustive match on Any; missing pattern: Any (type t, _)"
 
 (* ------------------------------------------------------------------ *)
 (* Expression lowering                                                 *)
@@ -1471,6 +1986,30 @@ let rec lower_evidence_node state lookup span (ev : Evidence.t) : D.expr =
   | Evidence.Ev_row_super (dict, index) -> at (D.Row_dict_super (recurse dict, index))
   | Evidence.Ev_row_field (dict, label) -> at (D.Row_dict_field (label, recurse dict))
   | Evidence.Ev_row_rest (dict, label) -> at (D.Row_dict_rest (label, recurse dict))
+  | Evidence.Ev_typerep_con (stamp, name) -> at (D.Typerep_con (stamp, name))
+  | Evidence.Ev_typerep_app (function_, argument) ->
+      at (D.Typerep_app (recurse function_, recurse argument))
+  | Evidence.Ev_typerep_row_type_empty -> at (D.Typerep_row_type [])
+  | Evidence.Ev_typerep_row_type (label, field, rest) ->
+      at (D.Typerep_row_type_extend (label, recurse field, recurse rest))
+  | Evidence.Ev_typerep_row_proto_empty -> at (D.Typerep_row_proto [])
+  | Evidence.Ev_typerep_row_proto (member, rest) ->
+      at (D.Typerep_row_proto_extend (recurse member, recurse rest))
+  | Evidence.Ev_typerep_app_fun typ -> at (D.Project (D.Typerep_app_fun, recurse typ))
+  | Evidence.Ev_typerep_app_arg typ -> at (D.Project (D.Typerep_app_arg, recurse typ))
+  | Evidence.Ev_typerep_row_type_field (typ, label) ->
+      at (D.Project (D.Typerep_row_type_field label, recurse typ))
+  | Evidence.Ev_typerep_row_type_rest (typ, label) ->
+      at (D.Project (D.Typerep_row_type_rest label, recurse typ))
+  | Evidence.Ev_typerep_row_proto_remove (row, proto) ->
+      at (D.Project (D.Typerep_row_proto_remove (recurse proto), recurse row))
+  | Evidence.Ev_proto_empty -> at D.Proto_dict_empty
+  | Evidence.Ev_proto_extend (proto, dict, rest) ->
+      at (D.Proto_dict_extend (recurse proto, recurse dict, recurse rest))
+  | Evidence.Ev_proto_find (proto, dict) ->
+      at (D.Proto_dict_find (recurse proto, recurse dict))
+  | Evidence.Ev_proto_remove (proto, dict) ->
+      at (D.Proto_dict_remove (recurse proto, recurse dict))
   | Evidence.Ev_lazy dict -> at (D.Make_once (recurse dict))
   | Evidence.Ev_force dict -> at (D.Force_once (recurse dict))
 
@@ -1508,8 +2047,10 @@ let rec lower_expr state env locals (expression : Typed_ast.expr) =
   | Typed_ast.E_literal literal -> at (D.Literal literal)
   | Typed_ast.E_variant name ->
       at (D.Poly (name, lower_variant_payload expression.span None))
-  | Typed_ast.E_type _ ->
-      error expression.span "type representations are not part of Phase 1b"
+  | Typed_ast.E_type (_, _, slot) ->
+      lower_slot state
+        (fun id -> List.assoc_opt (evidence_key id) locals)
+        expression.Typed_ast.span slot
   | Typed_ast.E_annot (inner, _) -> lower_expr state env locals inner
   | Typed_ast.E_tuple elements ->
       at (D.Tuple (List.map (lower_expr state env locals) elements))
@@ -1620,9 +2161,16 @@ and lower_match state env locals span scrutinee arms =
     List.map (fun (arm : Typed_ast.arm) -> (arm, resolve_root env arm.arm_pattern)) arms
   in
   let root_type = scrutinee.Typed_ast.typ in
-  let rows = List.map (fun (_, rp) -> [ to_np env rp ]) resolved in
-  check_match_coverage env span root_type rows;
-  check_redundancy env root_type resolved rows;
+  let patterns = List.map snd resolved in
+  ( if is_type_id_type root_type then check_reflect_coverage env span patterns
+    else
+      match any_row_of root_type with
+      | Some _ -> check_any_coverage span patterns
+      | None ->
+          let rows = List.map (fun rp -> [ to_np env rp ]) patterns in
+          check_match_coverage env span root_type rows;
+          check_redundancy env root_type resolved rows
+  );
   let decision = make_decision state in
   let rec build = function
     | [] -> D.at span (D.Fail "match failure")
@@ -1643,12 +2191,18 @@ and lower_function state env locals (pattern : Typed_ast.pattern) body =
   let root = fresh state in
   let resolved = resolve_root env pattern in
   let root_type = pattern.Typed_ast.typ in
-  let row = [ to_np env resolved ] in
-  ( match uncovered env [ root_type ] [ row ] with
-  | None -> ()
-  | Some _ ->
-      error pattern.span
-        "non-exhaustive function argument pattern; add a match expression"
+  ( if is_type_id_type root_type then check_reflect_coverage env pattern.span [ resolved ]
+    else
+      match any_row_of root_type with
+      | Some _ -> check_any_coverage pattern.span [ resolved ]
+      | None -> (
+          let row = [ to_np env resolved ] in
+          match uncovered env [ root_type ] [ row ] with
+          | None -> ()
+          | Some _ ->
+              error pattern.span
+                "non-exhaustive function argument pattern; add a match expression"
+        )
   );
   let decision = make_decision state in
   let access = D.at pattern.span (D.Var (D.Local root)) in
@@ -1739,6 +2293,9 @@ let lower_synonym env definition =
         | Typed_ast.P_wild ->
             error pattern.span "a wildcard cannot appear in a pattern synonym"
         | Typed_ast.P_type _ -> error pattern.span "type patterns are not constructible"
+        | Typed_ast.P_reflect _ | Typed_ast.P_any _ ->
+            error pattern.span
+              "reflected type patterns and Any unpacking are not constructible"
         | Typed_ast.P_evidence (_, _) ->
             error pattern.span
               "a pattern synonym cannot construct a constructor that seals dictionary \

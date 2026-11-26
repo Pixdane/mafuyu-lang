@@ -7,6 +7,9 @@
     - higher-kinded goals are compared by finite eta expansion;
     - row goals require the same normalized field sequence, the same tail and pointwise
       coercible fields;
+    - protocol row goals ([KTraits]) require the same member multiset and the same tail;
+      protocol elements are closed ground contracts with no [newtype] representation, so
+      member order is not observable; a flexible tail leaves the goal [Blocked];
     - base-kind goals combine GADT-local evidence (symmetry, transitivity and
       higher-kinded congruence) with structural role decomposition and [newtype]
       unfolding, guarded by a path-local visited-pair set and a fixed depth budget.
@@ -93,12 +96,14 @@ let rec kind_contains_constraint = function
 let rec has_quantifier t =
   match Types.repr t with
   | Types.TForall _ | Types.TQual _ -> true
-  | Types.TVar _ | Types.TBound _ | Types.TSkolem _ | Types.TCon _ | Types.TRow_empty ->
+  | Types.TVar _ | Types.TBound _ | Types.TSkolem _ | Types.TCon _ | Types.TRow_empty
+  | Types.TTraits_empty ->
       false
   | Types.TApp (head, argument) -> has_quantifier head || has_quantifier argument
   | Types.TArrow (domain, codomain) -> has_quantifier domain || has_quantifier codomain
   | Types.TTuple elements -> List.exists has_quantifier elements
   | Types.TRow_extend (_, field, rest) -> has_quantifier field || has_quantifier rest
+  | Types.TTraits_extend (member, rest) -> has_quantifier member || has_quantifier rest
 
 let is_unbound t = match Types.repr t with Types.TVar _ -> true | _ -> false
 
@@ -189,6 +194,37 @@ let rec may_equal left right =
              )
              left_fields right_fields
         && may_equal left_tail right_tail
+  | Types.TTraits_empty, Types.TTraits_empty -> true
+  | Types.TTraits_extend _, Types.TTraits_extend _
+  | Types.TTraits_extend _, Types.TTraits_empty
+  | Types.TTraits_empty, Types.TTraits_extend _ ->
+      (* Protocol rows are Gaster–Jones set rows: member order is not observable. *)
+      let left_members, left_tail = Types.trait_spine left in
+      let right_members, right_tail = Types.trait_spine right in
+      if
+        (not (Types.equal left_tail right_tail))
+        && (is_unbound left_tail || is_unbound right_tail)
+      then true
+      else
+        let rec match_members left_members right_members =
+          match left_members with
+          | [] -> right_members = []
+          | left_member :: rest -> (
+              let rec select prefix = function
+                | [] -> None
+                | right_member :: tail ->
+                    if may_equal left_member right_member then
+                      Some (List.rev_append prefix tail)
+                    else select (right_member :: prefix) tail
+              in
+              match select [] right_members with
+              | None -> false
+              | Some remaining -> match_members rest remaining
+            )
+        in
+        List.length left_members = List.length right_members
+        && match_members left_members right_members
+        && may_equal left_tail right_tail
   | Types.TForall _, _ | _, Types.TForall _ | Types.TQual _, _ | _, Types.TQual _ -> false
   | _ -> false
 
@@ -235,6 +271,8 @@ type key =
   | Key_qual of constraint_key list * key
   | Key_row_empty
   | Key_row_extend of int * key * key
+  | Key_traits_empty
+  | Key_traits_extend of key * key
 
 and constraint_key =
   | Key_pred of key
@@ -258,6 +296,8 @@ let rec key_of t =
   | Types.TRow_empty -> Key_row_empty
   | Types.TRow_extend (label, field, rest) ->
       Key_row_extend (Symbol.id label, key_of field, key_of rest)
+  | Types.TTraits_empty -> Key_traits_empty
+  | Types.TTraits_extend (member, rest) -> Key_traits_extend (key_of member, key_of rest)
 
 and key_of_constraint = function
   | Types.CPred predicate -> Key_pred (key_of predicate)
@@ -330,7 +370,8 @@ let rec compare ?(unfolding = Both) env visited depth left right =
               | Types.KArrow (argument_kind, _) ->
                   compare_eta env visited (depth - 1) left right argument_kind
               | Types.KRow -> compare_rows env visited (depth - 1) left right
-              | Types.KType | Types.KConstraint | Types.KTraits | Types.KUser _ ->
+              | Types.KTraits -> compare_traits env visited (depth - 1) left right
+              | Types.KType | Types.KConstraint | Types.KUser _ ->
                   compare_base unfolding env visited depth left right
             in
             match best_local with Some local -> better local searched | None -> searched
@@ -441,6 +482,39 @@ and compare_rows env visited depth left right =
            )
            left_fields right_fields
         )
+
+(** Protocol rows are Gaster–Jones set rows over closed ground contracts. Member order is
+    not observable, duplicates are rejected before a row ever reaches the solver, and a
+    protocol element has no [newtype] representation to unfold. The relation therefore
+    requires the same member multiset and the same tail; a flexible tail leaves the goal
+    blocked for a later instantiation. *)
+and compare_traits _env _visited _depth left right =
+  let left_members, left_tail = Types.trait_spine left in
+  let right_members, right_tail = Types.trait_spine right in
+  let tails_equal = Types.equal left_tail right_tail in
+  if (not tails_equal) && (is_unbound left_tail || is_unbound right_tail) then Blocked
+  else if not tails_equal then refuted "Coercible: protocol row tails differ"
+  else if List.length left_members <> List.length right_members then
+    refuted "Coercible: protocol row member sets differ"
+  else
+    let rec match_members left_members right_members =
+      match left_members with
+      | [] -> right_members = []
+      | left_member :: rest -> (
+          let rec select prefix = function
+            | [] -> None
+            | right_member :: tail ->
+                if Types.equal left_member right_member then
+                  Some (List.rev_append prefix tail)
+                else select (right_member :: prefix) tail
+          in
+          match select [] right_members with
+          | None -> false
+          | Some remaining -> match_members rest remaining
+        )
+    in
+    if match_members left_members right_members then Proved
+    else refuted "Coercible: protocol row member sets differ"
 
 (** Direct unfolding on opposite sides commutes. Try the pair with both unfolded once,
     then the single-side paths with the opposite unfold disabled. Structural and local

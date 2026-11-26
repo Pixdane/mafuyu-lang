@@ -18,6 +18,7 @@ type nominal = {
   export_variances : Types.variance list;
   newtype_rhs : (Types.binder list * Types.t) option;
   persist_marker : bool;
+  mutable persistable : bool option;
 }
 
 type type_entry =
@@ -280,6 +281,127 @@ let split_arrows t =
   in
   loop [] t
 
+(* ------------------------------------------------------------------ *)
+(* Protocol rows ([Row RProto])                                        *)
+(* ------------------------------------------------------------------ *)
+
+let builtin_closed_constraints =
+  [ "TypeRep"; "Coercible"; "Persist"; "Impls"; "RowFields" ]
+
+let is_builtin_closed_constraint (info : Types.tcon_info) =
+  String.equal info.Types.origin_module "Core"
+  && List.exists (String.equal info.Types.name) builtin_closed_constraints
+
+let rec types_closed (t : Types.t) =
+  match Types.repr t with
+  | TVar _ | TBound _ | TSkolem _ | TForall _ | TQual _ -> false
+  | TCon _ | TRow_empty | TTraits_empty -> true
+  | TApp (f, x) | TArrow (f, x) -> types_closed f && types_closed x
+  | TTuple elements -> List.for_all types_closed elements
+  | TRow_extend (_, field, rest) -> types_closed field && types_closed rest
+  | TTraits_extend (member, rest) -> types_closed member && types_closed rest
+
+(** A protocol member is a closed ground user constraint constructor or a closed partial
+    application of one: [P : Type -> Constraint], no variables, no builtin predicate. *)
+let protocol_element_ok span (t : Types.t) =
+  if not (Types.equal_kind (Types.kind_of t) (KArrow (KType, KConstraint))) then begin
+    error span "protocol element %s must have kind Type -> Constraint, but has kind %s"
+      (Types.show t)
+      (Types.show_kind (Types.kind_of t))
+  end;
+  if not (types_closed t) then begin
+    error span "protocol element %s must be closed and ground (no type variables)"
+      (Types.show t)
+  end;
+  match Types.spine t with
+  | TCon info, _ when is_builtin_closed_constraint info ->
+      error span "builtin closed constraint '%s' is not permitted in a protocol row"
+        info.name
+  | TCon _, _ -> ()
+  | _ ->
+      error span "protocol element %s must be headed by a user constraint constructor"
+        (Types.show t)
+
+let protocol_elements_distinct span (members : Types.t list) =
+  let rec go = function
+    | [] -> ()
+    | member :: rest ->
+        if List.exists (Types.equal member) rest then begin
+          error span "duplicate protocol %s in a protocol row" (Types.show member)
+        end;
+        go rest
+  in
+  go members
+
+(** A rigid protocol row variable may only be extended with the protocols its signature
+    declared in [lacks_given]. *)
+let check_rigid_protocol_lacks span (members : Types.t list) (tail : Types.t) =
+  match Types.repr tail with
+  | TSkolem (binder, _) when Types.equal_kind binder.binder_kind KTraits ->
+      let missing =
+        List.filter
+          (fun member -> not (List.exists (Types.equal member) binder.proto_lacks))
+          members
+      in
+      if missing <> [] then begin
+        error span
+          "rigid row variable '%s' lacks the protocols %s; declare them as 'where %s \\ \
+           { ... }'"
+          binder.binder_name
+          (String.concat ", " (List.map Types.show missing))
+          binder.binder_name
+      end
+  | _ -> ()
+
+let add_proto_lack (binder : Types.binder) member =
+  if not (List.exists (Types.equal member) binder.proto_lacks) then
+    binder.proto_lacks <- binder.proto_lacks @ [ member ]
+
+(** Collect the implicit [lacks_given] set of every quantified [Traits] row variable:
+    flattened protocol prefixes [{P..|r}] and explicit [r \\ {Q..}] clauses. *)
+let rec collect_proto_lacks (t : Types.t) =
+  match Types.repr t with
+  | TForall (_, body) -> collect_proto_lacks body
+  | TTraits_extend _ ->
+      let members, tail = Types.trait_spine t in
+      ( match Types.repr tail with
+      | TBound binder when Types.equal_kind binder.binder_kind KTraits ->
+          (* The whole flattened prefix is prohibited from the residual tail, not just
+             the innermost extension. *)
+          List.iter (add_proto_lack binder) members
+      | _ -> ()
+      );
+      List.iter collect_proto_lacks members;
+      collect_proto_lacks tail
+  | TRow_extend (_, field, rest) ->
+      collect_proto_lacks field;
+      collect_proto_lacks rest
+  | TApp (f, x) | TArrow (f, x) ->
+      collect_proto_lacks f;
+      collect_proto_lacks x
+  | TTuple elements -> List.iter collect_proto_lacks elements
+  | TQual (constraints, body) ->
+      List.iter collect_proto_lacks_constraint constraints;
+      collect_proto_lacks body
+  | TVar _ | TBound _ | TSkolem _ | TCon _ | TRow_empty | TTraits_empty -> ()
+
+and collect_proto_lacks_constraint (constraint_ : Types.constraint_) =
+  match constraint_ with
+  | CPred predicate -> collect_proto_lacks predicate
+  | CLacks (row, members) ->
+      ( match Types.repr row with
+      | TBound binder when Types.equal_kind binder.binder_kind KTraits ->
+          List.iter (add_proto_lack binder) members
+      | _ -> ()
+      );
+      List.iter collect_proto_lacks members
+  | CRowFields (head, row) ->
+      collect_proto_lacks head;
+      collect_proto_lacks row
+  | CForall (_, premises, head) ->
+      List.iter collect_proto_lacks_constraint premises;
+      collect_proto_lacks head
+
 let rec resolve_internal ?expected ~env ~scope ~active ~depth (t : C.typ) : Types.t =
   let result =
     match t.C.node with
@@ -328,7 +450,13 @@ let rec resolve_internal ?expected ~env ~scope ~active ~depth (t : C.typ) : Type
             scope qvars binders
         in
         let body = resolve_internal ~env ~scope ~active ~depth body in
+        collect_proto_lacks body;
         TForall (binders, body)
+    | C.T_kinded (typ, kind) ->
+        let kind =
+          convert_kind ~lookup_kind:env.lookup_kind ~relaxed:false t.C.span kind
+        in
+        resolve_internal ~env ~scope ~active ~depth ~expected:kind typ
     | C.T_qualified (constraints, body) ->
         let constraints =
           List.map (resolve_constraint ~env ~scope ~active ~depth) constraints
@@ -424,9 +552,7 @@ and apply_coercible_spine ~env ~scope ~active ~depth ~span head args =
           apply_spine ~env ~scope ~active ~depth ~span applied extra
     )
 
-and kind_allowed_for_type_rep = function
-  | KConstraint | KTraits -> false
-  | kind -> not (kind_has_constraint kind)
+and kind_allowed_for_type_rep = function KConstraint -> false | _ -> true
 
 (** [TypeRep] also uses an erased kind placeholder and accepts any concrete non-constraint
     kind. *)
@@ -440,27 +566,77 @@ and apply_type_rep_spine ~env ~scope ~active ~depth ~span head args =
         error span "TypeRep expects a type of concrete kind but found %s"
           (Types.show_kind kind)
       end;
+      if not (Reflection.in_domain arg) then begin
+        error span
+          "TypeRep expects a term in the reflection domain, but found %s (kind %s); \
+           forall/qualified terms and builtin closed constraints are excluded"
+          (Types.show arg) (Types.show_kind kind)
+      end;
       apply_spine ~env ~scope ~active ~depth ~span (TApp (head, arg)) rest
 
 and resolve_row ~env ~scope ~active ~depth ~span ~expected items tail =
+  let flavor =
+    match expected with
+    | Some kind when Types.equal_kind kind KRow -> Some KRow
+    | Some kind when Types.equal_kind kind KTraits -> Some KTraits
+    | _ -> None
+  in
   match items with
   | C.Row_traits [] -> (
-      match expected with
-      | Some kind when Types.equal_kind kind KRow -> (
-          match tail with
-          | None -> TRow_empty
-          | Some tail -> resolve_internal ~env ~scope ~active ~depth ~expected:KRow tail
-        )
-      | _ -> error span "an empty traits row is only supported where a Row is expected"
+      match (flavor, tail) with
+      | Some KRow, None -> TRow_empty
+      | Some KRow, Some tail ->
+          resolve_internal ~env ~scope ~active ~depth ~expected:KRow tail
+      | Some KTraits, None -> TTraits_empty
+      | Some KTraits, Some tail ->
+          resolve_internal ~env ~scope ~active ~depth ~expected:KTraits tail
+      | Some kind, _ ->
+          error span "an empty row cannot have kind %s" (Types.show_kind kind)
+      | None, Some tail ->
+          let tail = resolve_internal ~env ~scope ~active ~depth tail in
+          let kind = Types.kind_of tail in
+          if not (Types.equal_kind kind KRow || Types.equal_kind kind KTraits) then
+            error span "a row tail must have kind Row or Traits, but has kind %s"
+              (Types.show_kind kind);
+          tail
+      | None, None ->
+          error span
+            "empty row '{}' is ambiguous; write 'Rec {}' / 'Any {}' or annotate it as \
+             '({} : Row)' / '({} : Traits)'"
     )
-  | C.Row_traits predicates ->
-      List.iter
-        (fun predicate ->
-          ignore
-            (resolve_internal ~env ~scope ~active ~depth ~expected:KConstraint predicate)
-        )
-        predicates;
-      error span "traits rows are not representable in the Phase 1a internal type kernel"
+  | C.Row_traits predicates -> (
+      match flavor with
+      | Some KRow ->
+          error span
+            "a traits row cannot be used where a Row is expected; protocol rows have \
+             kind Traits"
+      | _ ->
+          let resolved =
+            List.map
+              (fun predicate ->
+                resolve_internal ~env ~scope ~active ~depth
+                  ~expected:(KArrow (KType, KConstraint))
+                  predicate
+              )
+              predicates
+          in
+          let tail =
+            match tail with
+            | None -> TTraits_empty
+            | Some tail ->
+                resolve_internal ~env ~scope ~active ~depth ~expected:KTraits tail
+          in
+          let row =
+            List.fold_right
+              (fun member rest -> TTraits_extend (member, rest))
+              resolved tail
+          in
+          let spine, _ = Types.trait_spine row in
+          List.iter (protocol_element_ok span) spine;
+          protocol_elements_distinct span spine;
+          check_rigid_protocol_lacks span spine tail;
+          row
+    )
   | C.Row_fields fields ->
       let tail =
         match tail with
@@ -491,18 +667,26 @@ and resolve_constraint ~env ~scope ~active ~depth (c : C.constraint_) : Types.co
       let row_type =
         match List.assoc_opt row scope with
         | Some value ->
-            if not (Types.equal_kind (Types.kind_of value) KRow) then
-              error c.C.span "row variable '%s' in a lacks constraint has non-row kind"
+            if not (Types.equal_kind (Types.kind_of value) KTraits) then
+              error c.C.span
+                "lacks constraint on row variable '%s' requires a Traits kind; Row lacks \
+                 constraints are written as part of the row type"
                 row;
             value
         | None -> error c.C.span "unbound row variable '%s' in a lacks constraint" row
       in
-      CLacks
-        ( row_type,
-          List.map
-            (fun member -> resolve_internal ~env ~scope ~active ~depth member)
-            members
-        )
+      let resolved_members =
+        List.map
+          (fun member ->
+            resolve_internal ~env ~scope ~active ~depth
+              ~expected:(KArrow (KType, KConstraint))
+              member
+          )
+          members
+      in
+      List.iter (protocol_element_ok c.C.span) resolved_members;
+      protocol_elements_distinct c.C.span resolved_members;
+      CLacks (row_type, resolved_members)
   | C.C_forall (qvars, constraints, body) ->
       let binders = make_quantifiers ~lookup_kind:env.lookup_kind c.C.span qvars in
       let scope =
@@ -529,6 +713,68 @@ let resolve ?(scope = []) ?expected env typ =
 
 let constraint_in_scope env scope (c : C.constraint_) : Types.constraint_ =
   resolve_constraint ~env ~scope ~active:[] ~depth:0 c
+
+let rec contains_forall_or_qual (t : Types.t) =
+  match Types.repr t with
+  | TForall _ | TQual _ -> true
+  | TCon _ | TVar _ | TBound _ | TSkolem _ | TRow_empty | TTraits_empty -> false
+  | TApp (f, x) | TArrow (f, x) -> contains_forall_or_qual f || contains_forall_or_qual x
+  | TTuple elements -> List.exists contains_forall_or_qual elements
+  | TRow_extend (_, field, rest) ->
+      contains_forall_or_qual field || contains_forall_or_qual rest
+  | TTraits_extend (member, rest) ->
+      contains_forall_or_qual member || contains_forall_or_qual rest
+
+let rec contains_builtin_constraint (t : Types.t) =
+  match Types.repr t with
+  | TCon info -> is_builtin_closed_constraint info
+  | TApp (f, x) | TArrow (f, x) ->
+      contains_builtin_constraint f || contains_builtin_constraint x
+  | TTuple elements -> List.exists contains_builtin_constraint elements
+  | TForall (binders, body) ->
+      List.exists
+        (fun (binder : Types.binder) ->
+          List.exists contains_builtin_constraint binder.proto_lacks
+        )
+        binders
+      || contains_builtin_constraint body
+  | TQual (constraints, body) ->
+      List.exists contains_builtin_constraint_constraint constraints
+      || contains_builtin_constraint body
+  | TVar _ | TBound _ | TSkolem _ | TRow_empty | TTraits_empty -> false
+  | TRow_extend (_, field, rest) ->
+      contains_builtin_constraint field || contains_builtin_constraint rest
+  | TTraits_extend (member, rest) ->
+      contains_builtin_constraint member || contains_builtin_constraint rest
+
+and contains_builtin_constraint_constraint (constraint_ : Types.constraint_) =
+  Types.exists_constraint_type contains_builtin_constraint constraint_
+
+(** Resolve [type tau] (a first-class [TypeId] expression). The kind is synthesised from
+    the term itself: a bare [{}] is ambiguous between [Row] and [Traits] and is rejected
+    with a hint to annotate it or write [Rec {}] / [Any {}]. The resolved term must be in
+    the [TypeRep] domain. *)
+let resolve_type_id ?(scope = []) env (typ : C.typ) : Types.t =
+  let resolved = resolve_internal ~env ~scope ~active:[] ~depth:0 typ in
+  let kind = Types.kind_of resolved in
+  if Types.equal_kind kind KConstraint then begin
+    error typ.C.span
+      "type_id expects a monomorphic type, row or kinded term, not a Constraint"
+  end;
+  if contains_forall_or_qual resolved then begin
+    error typ.C.span
+      "type_id expects a monomorphic term: forall and qualified types are outside the \
+       TypeRep domain"
+  end;
+  if contains_builtin_constraint resolved then begin
+    error typ.C.span
+      "type_id cannot reflect a builtin closed constraint \
+       (TypeRep/Coercible/Persist/Impls/RowFields)"
+  end;
+  if not (Reflection.in_domain resolved) then begin
+    error typ.C.span "type_id expects a term in the TypeRep reflection domain"
+  end;
+  resolved
 
 (* ------------------------------------------------------------------ *)
 (* Signature closure                                                   *)
@@ -687,9 +933,18 @@ let infer_free_binders ~env ~span ~scope ~roots ~constraint_roots : Types.binder
     | C.T_qualified (constraints, body) ->
         List.iter (scan_constraint bound) constraints;
         scan bound body expected
+    | C.T_kinded (typ, kind) ->
+        let kind =
+          convert_kind ~lookup_kind:env.lookup_kind ~relaxed:false t.C.span kind
+        in
+        ignore (scan bound typ (Some kind));
+        Some kind
     | C.T_row (items, tail) -> (
         let expected_row =
           match expected with Some kind -> Types.equal_kind kind KRow | None -> false
+        in
+        let expected_traits =
+          match expected with Some kind -> Types.equal_kind kind KTraits | None -> false
         in
         match items with
         | C.Row_fields fields ->
@@ -699,15 +954,28 @@ let infer_free_binders ~env ~span ~scope ~roots ~constraint_roots : Types.binder
             | Some tail -> ignore (scan bound tail (Some KRow))
             );
             Some KRow
-        | C.Row_traits [] when expected_row ->
-            ( match tail with
-            | None -> ()
-            | Some tail -> ignore (scan bound tail (Some KRow))
-            );
-            Some KRow
+        | C.Row_traits [] -> (
+            if expected_row then begin
+              ( match tail with
+              | None -> ()
+              | Some tail -> ignore (scan bound tail (Some KRow))
+              );
+              Some KRow
+            end
+            else if expected_traits then begin
+              ( match tail with
+              | None -> ()
+              | Some tail -> ignore (scan bound tail (Some KTraits))
+              );
+              Some KTraits
+            end
+            else match tail with None -> None | Some tail -> scan bound tail None
+          )
         | C.Row_traits predicates ->
             List.iter
-              (fun predicate -> ignore (scan bound predicate (Some KConstraint)))
+              (fun predicate ->
+                ignore (scan bound predicate (Some (KArrow (KType, KConstraint))))
+              )
               predicates;
             ( match tail with
             | None -> ()
@@ -720,10 +988,10 @@ let infer_free_binders ~env ~span ~scope ~roots ~constraint_roots : Types.binder
     | C.C_pred predicate -> ignore (scan bound predicate (Some KConstraint))
     | C.C_lacks (row, members) ->
         let row = sym row in
+        List.iter (fun member -> ignore (scan bound member None)) members;
         if not (SMap.mem row bound) then begin
-          add row KRow
-        end;
-        List.iter (fun member -> ignore (scan bound member None)) members
+          add row KTraits
+        end
     | C.C_forall (qvars, constraints, body) ->
         let binders =
           List.map
@@ -759,10 +1027,85 @@ let close_signature ~env ~scope ~span (typ : C.typ) : Types.t =
     resolve_internal ~env ~scope:(free_scope @ scope) ~active:[] ~depth:0 ~expected:KType
       typ
   in
+  collect_proto_lacks resolved;
   let explicit, body = split_leading_forall resolved in
   match binders @ explicit with [] -> body | all -> TForall (all, body)
 
 let signature ?(scope = []) env typ = close_signature ~env ~scope ~span:typ.C.span typ
+
+(** Infer the kinds required by branch-local pattern variables. [qvars] keeps its order
+    and explicit kinds are honoured; a qvar without an explicit kind must be inferable
+    from the constructor expectations in [roots]. Every returned entry is [(name, kind)].
+*)
+let infer_pattern_binders ~scope ~env ~span ~roots ~qvars : (string * Types.kind) list =
+  let explicit =
+    List.map
+      (fun ((name, kind) : C.qvar) ->
+        let name = sym name in
+        match kind with
+        | None -> (name, None)
+        | Some kind ->
+            let kind =
+              convert_kind ~lookup_kind:env.lookup_kind ~relaxed:false span kind
+            in
+            (name, Some kind)
+      )
+      qvars
+  in
+  let seed_scope =
+    List.fold_left
+      (fun scope (name, kind) ->
+        match kind with
+        | None -> scope
+        | Some kind -> (name, TBound (fresh_binder ~name kind)) :: scope
+      )
+      scope explicit
+  in
+  let inferred =
+    infer_free_binders ~env ~span ~scope:seed_scope
+      ~roots:(List.map (fun typ -> (typ, None)) roots)
+      ~constraint_roots:[]
+  in
+  let inferred_kind name =
+    match
+      List.find_opt
+        (fun (binder : Types.binder) -> String.equal binder.binder_name name)
+        inferred
+    with
+    | Some binder -> binder.binder_kind
+    | None -> KType
+  in
+  let qvar_names = List.map fst explicit in
+  let resolved_qvars =
+    List.map
+      (fun (name, kind) ->
+        match kind with
+        | Some kind -> (name, kind)
+        | None ->
+            if
+              not
+                (List.exists
+                   (fun (binder : Types.binder) -> String.equal binder.binder_name name)
+                   inferred
+                )
+            then
+              error span
+                "cannot infer the kind of pattern type variable '%s'; annotate it as \
+                 '(forall (%s : Kind). ...)'"
+                name name;
+            (name, inferred_kind name)
+      )
+      explicit
+  in
+  let extra =
+    List.filter_map
+      (fun (binder : Types.binder) ->
+        if List.exists (String.equal binder.binder_name) qvar_names then None
+        else Some (binder.binder_name, binder.binder_kind)
+      )
+      inferred
+  in
+  resolved_qvars @ extra
 
 (** Resolve an instance head together with its premises, inferring the instance's free
     parameters from both jointly. The result is [binders, premises, head] with the head
@@ -779,6 +1122,8 @@ let instance_signature env ~span (head : C.typ) (premises : C.constraint_ list) 
     resolve_internal ~env ~scope ~active:[] ~depth:0 ~expected:KConstraint head
   in
   let premises = List.map (resolve_constraint ~env ~scope ~active:[] ~depth:0) premises in
+  collect_proto_lacks head;
+  List.iter collect_proto_lacks_constraint premises;
   (binders, premises, head)
 
 (* ------------------------------------------------------------------ *)
@@ -799,6 +1144,7 @@ let rec occurs_free_name bound name (t : C.typ) =
   | C.T_qualified (constraints, body) ->
       List.exists (occurs_free_constraint bound name) constraints
       || occurs_free_name bound name body
+  | C.T_kinded (typ, _) -> occurs_free_name bound name typ
   | C.T_row (items, tail) -> (
       occurs_free_row_items bound name items
       || match tail with None -> false | Some tail -> occurs_free_name bound name tail
@@ -830,6 +1176,7 @@ let rec peel_gadt_prefix (t : C.typ) =
   | C.T_qualified (constraints, body) ->
       let bound, rest, body = peel_gadt_prefix body in
       (bound, constraints @ rest, body)
+  | C.T_kinded (typ, _) -> peel_gadt_prefix typ
   | _ -> (SSet.empty, [], t)
 
 let rec peel_arrow_result (t : C.typ) =
@@ -839,6 +1186,7 @@ let rec peel_arrow_result (t : C.typ) =
       | C.T_app (g, _) when is_arrow_con_ast g -> peel_arrow_result rhs
       | _ -> t
     )
+  | C.T_kinded (typ, _) -> peel_arrow_result typ
   | _ -> t
 
 let gadt_restricted (def : C.type_def) (params : param list) : bool array =
@@ -983,6 +1331,9 @@ let rec mentions_target target (t : Types.t) =
       || mentions_target target body
   | TRow_extend (_, field, tail) ->
       mentions_target target field || mentions_target target tail
+  | TTraits_empty -> false
+  | TTraits_extend (member, tail) ->
+      mentions_target target member || mentions_target target tail
 
 and mentions_constraint_target target (constraint_ : Types.constraint_) =
   match constraint_ with
@@ -1032,6 +1383,9 @@ let rec occurrences target pol rol (t : Types.t) : occurrence =
   | TRow_empty -> no_occurrence
   | TRow_extend (_, field, tail) ->
       join_occurrence (occurrences target pol rol field) (occurrences target pol rol tail)
+  | TTraits_empty -> no_occurrence
+  | TTraits_extend (member, tail) ->
+      join_occurrence (occurrences target pol rol member) (occurrences target pol rol tail)
 
 and application_occurrences target pol rol (t : Types.t) : occurrence =
   let head, args = flatten_t_app t in
@@ -1130,6 +1484,7 @@ let entry_of_state (state : entry_state) : type_entry =
           export_variances = List.map export_variance_of_param state.ns_params;
           newtype_rhs = state.ns_newtype_rhs;
           persist_marker = state.ns_persist_marker;
+          persistable = None;
         }
   | Alias_state state ->
       let params = param_binders state.as_params in
@@ -1588,6 +1943,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
       | C.T_tuple items -> List.fold_left of_typ acc items
       | C.T_app (f, a) -> of_typ (of_typ acc f) a
       | C.T_forall (_, body) -> of_typ acc body
+      | C.T_kinded (typ, _) -> of_typ acc typ
       | C.T_qualified (constraints, body) ->
           let acc = List.fold_left of_constraint acc constraints in
           of_typ acc body
@@ -1773,6 +2129,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
     | C.T_tuple items -> List.fold_left type_dependencies acc items
     | C.T_app (f, a) -> type_dependencies (type_dependencies acc f) a
     | C.T_forall (_, body) -> type_dependencies acc body
+    | C.T_kinded (typ, _) -> type_dependencies acc typ
     | C.T_qualified (constraints, body) ->
         type_dependencies (List.fold_left constraint_dependencies acc constraints) body
     | C.T_row (items, tail) -> (
@@ -1859,7 +2216,9 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
         resolved_dependencies_of_type !acc body
     | TRow_extend (_, field, tail) ->
         resolved_dependencies_of_type (resolved_dependencies_of_type acc field) tail
-    | TVar _ | TBound _ | TSkolem _ | TRow_empty -> acc
+    | TTraits_extend (member, tail) ->
+        resolved_dependencies_of_type (resolved_dependencies_of_type acc member) tail
+    | TVar _ | TBound _ | TSkolem _ | TRow_empty | TTraits_empty -> acc
   in
   let resolved_nominal_dependencies name =
     let state, _ = Hashtbl.find nominal_by_name name in
@@ -1912,8 +2271,14 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
             )
           | TForall (_, body) -> visit body
           | TQual (_, body) -> visit body
+          | TRow_extend (_, field, tail) ->
+              visit field;
+              visit tail
+          | TTraits_extend (member, tail) ->
+              visit member;
+              visit tail
           | TVar _ | TBound _ | TSkolem _ | TArrow _ | TTuple _ | TRow_empty
-          | TRow_extend _ ->
+          | TTraits_empty ->
               ()
         in
         visit payload;

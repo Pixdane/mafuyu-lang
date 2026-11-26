@@ -69,6 +69,10 @@ type state = {
   solver : Solver.state;
   mutable wanted : Solver.wanted list;
   mutable givens : (Types.constraint_ * Evidence.t) list;
+  mutable pack_rows : (Types.tvar * Types.t) list;
+      (** Row metavariables introduced by a [Core.pack] instantiation, paired with the
+          packed type argument. Only these may be closed to [{}] by the late orphan-tail
+          default, and only for a concrete packed type. *)
 }
 (** Wanted constraints are solved per declaration. [wanted] keeps the pending items in
     creation order; [givens] is the current lexical evidence scope (signature parameters,
@@ -144,6 +148,17 @@ let bool_ty ctx span = prim_con ctx span "Bool"
 let string_ty ctx span = prim_con ctx span "String"
 let type_id_ty ctx span = prim_con ctx span "TypeId"
 
+(** Build a built-in predicate application such as [TypeRep t], [Persist t] or [Impls t r]
+    from the nominal trait head in the core environment. *)
+let builtin_predicate ctx span name arguments =
+  List.fold_left
+    (fun head argument -> Types.TApp (head, argument))
+    (prim_con ctx span name) arguments
+
+let type_rep_predicate ctx span typ = builtin_predicate ctx span "TypeRep" [ typ ]
+let persist_predicate ctx span typ = builtin_predicate ctx span "Persist" [ typ ]
+let impls_predicate ctx span typ row = builtin_predicate ctx span "Impls" [ typ; row ]
+
 let literal_ty ctx span = function
   | Core_ast.L_unit -> unit_ty ctx span
   | Core_ast.L_bool _ -> bool_ty ctx span
@@ -159,6 +174,8 @@ let is_prim_ty ctx name ty =
       | None -> false
     )
   | _ -> false
+
+let is_type_id ctx ty = is_prim_ty ctx "TypeId" (top ctx ty)
 
 (* ------------------------------------------------------------------ *)
 (* Rows and nominal records                                            *)
@@ -258,17 +275,36 @@ let evidence_apply span slots expr typ =
     instantiated, and every constraint becomes a wanted goal whose evidence slot must be
     applied to the value expression by the caller via {!evidence_apply}. Only non-zero
     slot constraints appear in the returned list, in declaration order. *)
-let instantiate_use ctx ~span typ =
+let impls_rows constraint_ =
+  let rows = ref [] in
+  Types.iter_constraint_types
+    (fun typ ->
+      match Types.spine (Types.repr typ) with
+      | Types.TCon head, [ subject; row ] when Types.is_core "Impls" head -> (
+          match Types.repr row with
+          | Types.TVar tvar -> rows := (tvar, subject) :: !rows
+          | _ -> ()
+        )
+      | _ -> ()
+    )
+    constraint_;
+  !rows
+
+let instantiate_use ?(pack = false) ctx ~span typ =
   let binders, constraints, body = peel_leading typ in
   let mapping =
     List.map
       (fun binder ->
-        (binder.Types.binder_id, Types.fresh ~level:ctx.st.level binder.Types.binder_kind)
+        (binder.Types.binder_id, Types.fresh_from_binder ~level:ctx.st.level binder)
       )
       binders
   in
   let body = if mapping = [] then body else Types.subst mapping body in
   let constraints = List.map (Types.subst_constraint mapping) constraints in
+  if pack then
+    List.iter
+      (fun constraint_ -> ctx.st.pack_rows <- impls_rows constraint_ @ ctx.st.pack_rows)
+      constraints;
   let slots =
     List.filter_map
       (fun (constraint_, slot) -> if nonzero_slot constraint_ then Some slot else None)
@@ -304,7 +340,7 @@ let instantiate_type ctx typ =
   let mapping =
     List.map
       (fun binder ->
-        (binder.Types.binder_id, Types.fresh ~level:ctx.st.level binder.Types.binder_kind)
+        (binder.Types.binder_id, Types.fresh_from_binder ~level:ctx.st.level binder)
       )
       binders
   in
@@ -345,10 +381,11 @@ let constraint_metas typ =
         go domain;
         go codomain
     | Types.TTuple elements -> List.iter go elements
-    | Types.TRow_extend (_, field, rest) ->
+    | Types.TRow_extend (_, field, rest) | Types.TTraits_extend (field, rest) ->
         go field;
         go rest
-    | Types.TVar _ | Types.TBound _ | Types.TSkolem _ | Types.TCon _ | Types.TRow_empty ->
+    | Types.TVar _ | Types.TBound _ | Types.TSkolem _ | Types.TCon _ | Types.TRow_empty
+    | Types.TTraits_empty ->
         ()
   in
   go typ;
@@ -376,7 +413,7 @@ let occurs_bad ~matches ty =
     | Types.TVar tvar -> matches (`Var tvar) && polarity <> Positive
     | Types.TBound binder -> matches (`Bound binder) && polarity <> Positive
     | Types.TSkolem (binder, _) -> matches (`Skolem binder) && polarity <> Positive
-    | Types.TCon _ | Types.TRow_empty -> false
+    | Types.TCon _ | Types.TRow_empty | Types.TTraits_empty -> false
     | Types.TApp _ -> (
         let head, arguments = Types.spine ty in
         match Types.repr head with
@@ -400,6 +437,7 @@ let occurs_bad ~matches ty =
            constraint would silently be dropped or left ambiguous. *)
         List.exists (constraint_exists (go Neutral)) constraints || go polarity body
     | Types.TRow_extend (_, field, rest) -> go polarity field || go polarity rest
+    | Types.TTraits_extend (protocol, rest) -> go Neutral protocol || go Neutral rest
   in
   go Positive ty
 
@@ -426,7 +464,9 @@ let rec subst_vars mapping ty =
       | Some replacement -> replacement
       | None -> Types.TVar tvar
     )
-  | Types.TBound _ | Types.TSkolem _ | Types.TCon _ | Types.TRow_empty -> ty
+  | Types.TBound _ | Types.TSkolem _ | Types.TCon _ | Types.TRow_empty
+  | Types.TTraits_empty ->
+      ty
   | Types.TApp (head, argument) ->
       Types.TApp (subst_vars mapping head, subst_vars mapping argument)
   | Types.TArrow (domain, codomain) ->
@@ -440,6 +480,8 @@ let rec subst_vars mapping ty =
         )
   | Types.TRow_extend (label, field, rest) ->
       Types.TRow_extend (label, subst_vars mapping field, subst_vars mapping rest)
+  | Types.TTraits_extend (protocol, rest) ->
+      Types.TTraits_extend (subst_vars mapping protocol, subst_vars mapping rest)
 
 let rec rename_skolems mapping ty =
   match Types.repr ty with
@@ -448,7 +490,9 @@ let rec rename_skolems mapping ty =
       | Some replacement -> replacement
       | None -> ty
     )
-  | Types.TVar _ | Types.TBound _ | Types.TCon _ | Types.TRow_empty -> ty
+  | Types.TVar _ | Types.TBound _ | Types.TCon _ | Types.TRow_empty | Types.TTraits_empty
+    ->
+      ty
   | Types.TApp (head, argument) ->
       Types.TApp (rename_skolems mapping head, rename_skolems mapping argument)
   | Types.TArrow (domain, codomain) ->
@@ -462,11 +506,15 @@ let rec rename_skolems mapping ty =
         )
   | Types.TRow_extend (label, field, rest) ->
       Types.TRow_extend (label, rename_skolems mapping field, rename_skolems mapping rest)
+  | Types.TTraits_extend (protocol, rest) ->
+      Types.TTraits_extend (rename_skolems mapping protocol, rename_skolems mapping rest)
 
 let rec occurs_skolem binder_id ty =
   match Types.repr ty with
   | Types.TSkolem (binder, _) -> binder.Types.binder_id = binder_id
-  | Types.TVar _ | Types.TBound _ | Types.TCon _ | Types.TRow_empty -> false
+  | Types.TVar _ | Types.TBound _ | Types.TCon _ | Types.TRow_empty | Types.TTraits_empty
+    ->
+      false
   | Types.TApp (head, argument) ->
       occurs_skolem binder_id head || occurs_skolem binder_id argument
   | Types.TArrow (domain, codomain) ->
@@ -476,7 +524,7 @@ let rec occurs_skolem binder_id ty =
   | Types.TQual (constraints, body) ->
       List.exists (constraint_exists (occurs_skolem binder_id)) constraints
       || occurs_skolem binder_id body
-  | Types.TRow_extend (_, field, rest) ->
+  | Types.TRow_extend (_, field, rest) | Types.TTraits_extend (field, rest) ->
       occurs_skolem binder_id field || occurs_skolem binder_id rest
 
 (** A skolem created at or above [from_level] belongs to the current branch and must not
@@ -484,7 +532,9 @@ let rec occurs_skolem binder_id ty =
 let rec has_skolem_from from_level ty =
   match Types.repr ty with
   | Types.TSkolem (_, level) -> level >= from_level
-  | Types.TVar _ | Types.TBound _ | Types.TCon _ | Types.TRow_empty -> false
+  | Types.TVar _ | Types.TBound _ | Types.TCon _ | Types.TRow_empty | Types.TTraits_empty
+    ->
+      false
   | Types.TApp (head, argument) ->
       has_skolem_from from_level head || has_skolem_from from_level argument
   | Types.TArrow (domain, codomain) ->
@@ -494,7 +544,7 @@ let rec has_skolem_from from_level ty =
   | Types.TQual (constraints, body) ->
       List.exists (constraint_exists (has_skolem_from from_level)) constraints
       || has_skolem_from from_level body
-  | Types.TRow_extend (_, field, rest) ->
+  | Types.TRow_extend (_, field, rest) | Types.TTraits_extend (field, rest) ->
       has_skolem_from from_level field || has_skolem_from from_level rest
 
 let abstract_metas ~level ~allow ~protected ty =
@@ -732,18 +782,93 @@ let resolve_deferred ctx =
   in
   loop ()
 
+(** Close an isolated [Core.pack] row tail to [{}] at the declaration's final boundary.
+    Ambient rows and rows shared with other constraints are never defaulted. A ground
+    payload can default its fresh result row when that row is absent from the function's
+    input types, as in [let main () = pack 42]. *)
+let close_orphan_impls ctx ~observable =
+  let visible = Hashtbl.create 16 in
+  let add typ =
+    List.iter
+      (fun (tvar : Types.tvar) -> Hashtbl.replace visible tvar.Types.id ())
+      (Types.free_vars typ)
+  in
+  List.iter (fun (_, typ) -> add typ) ctx.locals;
+  List.iter (fun (_, typ) -> add typ) ctx.module_bindings;
+  List.iter (fun (_, typ) -> add typ) ctx.type_scope;
+  let wanted_count = Hashtbl.create 16 in
+  List.iter
+    (fun (wanted : Solver.wanted) ->
+      Types.iter_constraint_types
+        (fun typ ->
+          List.iter
+            (fun (tvar : Types.tvar) ->
+              let count =
+                Option.value (Hashtbl.find_opt wanted_count tvar.Types.id) ~default:0
+              in
+              Hashtbl.replace wanted_count tvar.Types.id (count + 1)
+            )
+            (Types.free_vars typ)
+        )
+        (Solver.wanted_constraint wanted)
+    )
+    ctx.st.wanted;
+  List.iter
+    (fun (constraint_, _) -> Types.iter_constraint_types add constraint_)
+    ctx.st.givens;
+  List.iter
+    (fun (item : deferred_item) ->
+      add item.left;
+      add item.right;
+      List.iter (fun (_, typ) -> add typ) !(item.equations)
+    )
+    ctx.st.deferred;
+  let contains row_id typ =
+    List.exists (fun (cell : Types.tvar) -> cell.id = row_id) (Types.free_vars typ)
+  in
+  let rec direct_any row_id typ =
+    match Types.repr typ with
+    | Types.TArrow (input, result) when not (contains row_id input) ->
+        direct_any row_id result
+    | Types.TApp (head, row) -> (
+        match (Types.repr head, Types.repr row) with
+        | Types.TCon info, Types.TVar cell -> Types.is_core "Any" info && cell.id = row_id
+        | _ -> false
+      )
+    | _ -> false
+  in
+  List.iter
+    (fun (tvar, subject) ->
+      match Types.repr (Types.TVar tvar) with
+      | Types.TVar row ->
+          let count = Option.value (Hashtbl.find_opt wanted_count row.id) ~default:0 in
+          if
+            count = 1
+            && (not (Hashtbl.mem visible row.id))
+            && List.for_all
+                 (fun typ ->
+                   (not (contains row.id typ))
+                   || (Reflection.is_ground subject && direct_any row.id typ)
+                 )
+                 observable
+          then Types.set_link row Types.TTraits_empty
+      | _ -> ()
+    )
+    ctx.st.pack_rows
+
 (** Discharge the pending proof obligations after the enclosing unification has settled. A
     non-final boundary keeps blocked goals for an outer expected type to determine; the
     final boundary reports the solver's deterministic diagnostic. *)
-let solve_wanted ctx ~final =
+let solve_wanted ?(observable = []) ctx ~final =
+  if final then close_orphan_impls ctx ~observable;
   let pending = Solver.solve ctx.st.solver ~final (List.rev ctx.st.wanted) in
   ctx.st.wanted <- List.rev pending
 
 (** Fixed-point settling: branch equalities may bind the metavariables that had blocked a
     goal, so the equalities must be retried before the proofs are inspected. *)
-let settle ctx ~final =
+let settle ?(observable = []) ctx ~final =
   resolve_deferred ctx;
-  solve_wanted ctx ~final
+  solve_wanted ~observable ctx ~final
 
 (* ------------------------------------------------------------------ *)
 (* Kind / signature resolution                                         *)
@@ -758,6 +883,18 @@ let resolve_type ctx typ =
   let resolved = resolve_type_unchecked ctx typ in
   ctx.env.validate_signature typ.Core_ast.span resolved;
   resolved
+
+(** Resolve the argument of [type tau]: unique synthesizable kind and no ambiguous empty
+    row. The [TypeRep] domain is validated by the caller after resolution. *)
+let resolve_type_id ctx typ =
+  kind_guard (fun () -> Kind.resolve_type_id ~scope:ctx.type_scope ctx.env.kinds typ)
+
+let require_type_id_domain span resolved =
+  if not (Reflection.in_domain resolved) then
+    error span
+      "type %s is outside the TypeRep domain: quantified types, builtin constraint \
+       predicates and higher-kinded forms cannot be reflected"
+      (Types.show resolved)
 
 let resolve_signature ctx typ =
   let resolved =
@@ -1073,11 +1210,12 @@ let constructor_pattern_parts ctx (constructor : Kind.constructor) =
         let id = binder.Types.binder_id and kind = binder.Types.binder_kind in
         let ty =
           match indices with
-          | Some indices when List.mem id indices -> Types.fresh ~level:ctx.st.level kind
+          | Some indices when List.mem id indices ->
+              Types.fresh_from_binder ~level:ctx.st.level binder
           | _ when constructor.Kind.gadt ->
-              let fresh = Types.fresh_binder ~name:binder.Types.binder_name kind in
-              Types.TSkolem (fresh, ctx.st.level)
-          | _ -> Types.fresh ~level:ctx.st.level kind
+              Types.skolem_from_binder ~level:ctx.st.level
+                (Types.fresh_binder ~name:binder.Types.binder_name kind)
+          | _ -> Types.fresh_from_binder ~level:ctx.st.level binder
         in
         (id, ty)
       )
@@ -1127,6 +1265,185 @@ let rec constructor_arguments span ty patterns =
             (Types.show ty)
     )
 
+(* ------------------------------------------------------------------ *)
+(* Reflected type patterns and Any unpacking                           *)
+(* ------------------------------------------------------------------ *)
+
+let qname_last path = match List.rev path with last :: _ -> Some last | [] -> None
+
+let is_any_qname qname =
+  match qname_last (qname_path qname) with Some "Any" -> true | _ -> false
+
+(** Recognise the unique [Any (type t, payload)] unpacking pattern. *)
+let rec any_unpack_pattern (pattern : Core_ast.pattern) =
+  match pattern.Core_ast.node with
+  | Core_ast.P_annot (inner, _) -> any_unpack_pattern inner
+  | Core_ast.P_con
+      ( qname,
+        [
+          {
+            Core_ast.node =
+              Core_ast.P_tuple
+                [ { Core_ast.node = Core_ast.P_type variable; _ }; payload ];
+            _;
+          };
+        ]
+      )
+    when is_any_qname qname ->
+      Some (qname, variable, payload)
+  | _ -> None
+
+(** Convert an internal kind back to raw syntax for seeding branch quantifiers. *)
+let rec core_kind_of_types = function
+  | Types.KType -> Core_ast.K_type
+  | Types.KConstraint -> Core_ast.K_constraint
+  | Types.KRow -> Core_ast.K_row
+  | Types.KTraits -> Core_ast.K_traits
+  | Types.KUser (_, name) -> Core_ast.K_user [ Symbol.of_string name ]
+  | Types.KArrow (left, right) ->
+      Core_ast.K_arrow (core_kind_of_types left, core_kind_of_types right)
+
+(** A bare [type t] pattern adopts the static subject's kind. *)
+let rec bare_type_variable (t : Core_ast.typ) =
+  match t.Core_ast.node with
+  | Core_ast.T_var name -> Some (text name)
+  | Core_ast.T_kinded (inner, _) -> bare_type_variable inner
+  | _ -> None
+
+let rec strip_pattern_annotation (pattern : Core_ast.pattern) =
+  match pattern.Core_ast.node with
+  | Core_ast.P_annot (inner, _) -> strip_pattern_annotation inner
+  | _ -> pattern
+
+(** Free type variables mentioned by a raw pattern type. The reflected branch must bind
+    every one of them with its own [forall] list; outer captures are rejected. *)
+let rec raw_type_vars acc (t : Core_ast.typ) =
+  match t.Core_ast.node with
+  | Core_ast.T_var name -> if List.mem (text name) acc then acc else text name :: acc
+  | Core_ast.T_con _ -> acc
+  | Core_ast.T_tuple members -> List.fold_left raw_type_vars acc members
+  | Core_ast.T_app (head, argument) -> raw_type_vars (raw_type_vars acc head) argument
+  | Core_ast.T_forall (qvars, body) ->
+      let bound = List.map (fun (name, _) -> text name) qvars in
+      List.filter (fun name -> not (List.mem name bound)) (raw_type_vars acc body)
+  | Core_ast.T_qualified (constraints, body) ->
+      List.fold_left
+        (fun acc constraint_ -> raw_constraint_vars acc constraint_)
+        (raw_type_vars acc body) constraints
+  | Core_ast.T_kinded (inner, _) -> raw_type_vars acc inner
+  | Core_ast.T_row (items, tail) -> (
+      let acc =
+        match items with
+        | Core_ast.Row_fields fields ->
+            List.fold_left (fun acc (_, ty) -> raw_type_vars acc ty) acc fields
+        | Core_ast.Row_traits elements -> List.fold_left raw_type_vars acc elements
+      in
+      match tail with None -> acc | Some tail -> raw_type_vars acc tail
+    )
+
+and raw_constraint_vars acc (constraint_ : Core_ast.constraint_) =
+  match constraint_.Core_ast.node with
+  | Core_ast.C_pred typ -> raw_type_vars acc typ
+  | Core_ast.C_lacks (_, members) -> List.fold_left raw_type_vars acc members
+  | Core_ast.C_forall (qvars, premises, body) ->
+      let bound = List.map (fun (name, _) -> text name) qvars in
+      let acc =
+        List.fold_left
+          (fun acc premise -> raw_constraint_vars acc premise)
+          (raw_type_vars acc body) premises
+      in
+      List.filter (fun name -> not (List.mem name bound)) acc
+  | Core_ast.C_row_fields (predicate, row) ->
+      raw_type_vars (raw_type_vars acc predicate) row
+
+(** Reject higher-order and open shapes. A reflected branch is a first-order constructor
+    tree, a closed row, or a bare branch binder. *)
+let validate_reflect_shape span (matched : Types.t) =
+  let error_open () =
+    error span "an open row tail is not allowed in a reflected type pattern: %s"
+      (Types.show matched)
+  in
+  let rec go t =
+    match Types.repr t with
+    | Types.TCon _ | Types.TSkolem _ | Types.TBound _ -> ()
+    | Types.TVar _ ->
+        error span
+          "a reflected type pattern may only use type variables bound by its own \
+           [forall]: %s"
+          (Types.show t)
+    | Types.TApp (head, argument) -> (
+        match Types.repr head with
+        | Types.TCon _ | Types.TApp _ ->
+            go head;
+            go argument
+        | Types.TVar _ | Types.TSkolem _ | Types.TBound _ ->
+            error span
+              "higher-order type patterns are not supported; pattern %s applies a type \
+               variable"
+              (Types.show matched)
+        | Types.TArrow _ | Types.TTuple _ | Types.TForall _ | Types.TQual _
+        | Types.TRow_empty | Types.TRow_extend _ | Types.TTraits_empty
+        | Types.TTraits_extend _ ->
+            error span "invalid reflected type pattern: %s" (Types.show matched)
+      )
+    | Types.TArrow (left, right) ->
+        go left;
+        go right
+    | Types.TTuple members -> List.iter go members
+    | Types.TRow_empty -> ()
+    | Types.TRow_extend (_, field, rest) -> (
+        go field;
+        match Types.repr rest with Types.TRow_empty -> () | _ -> error_open ()
+      )
+    | Types.TTraits_empty -> ()
+    | Types.TTraits_extend (member, rest) -> (
+        if not (Reflection.is_ground member) then
+          error span "a reflected protocol row element must be closed and ground: %s"
+            (Types.show member);
+        match Types.repr rest with Types.TTraits_empty -> () | _ -> error_open ()
+      )
+    | Types.TForall _ | Types.TQual _ ->
+        error span "a reflected type pattern may not contain a quantified type"
+  in
+  go matched
+
+(** Add a local [TypeRep] atom for every branch binder occurring in the reflected shape,
+    in deterministic pre-order. Returns [(evidence id, binder type)]. *)
+let collect_reflect_evidence ctx span ~allowed (matched : Types.t) =
+  let rec go acc t =
+    match Types.repr t with
+    | Types.TSkolem (binder, _) ->
+        if not (List.mem binder.Types.binder_id allowed) then
+          error span
+            "type variable '%s' escapes into a reflected pattern without being bound by \
+             this branch"
+            binder.Types.binder_name
+        else if List.mem_assoc binder.Types.binder_id acc then acc
+        else begin
+          let id = Evidence.fresh_var () in
+          add_given ctx (Types.CPred (type_rep_predicate ctx span t)) (Evidence.Ev_var id);
+          (binder.Types.binder_id, (id, t)) :: acc
+        end
+    | Types.TApp (head, argument) -> go (go acc head) argument
+    | Types.TArrow (left, right) -> go (go acc left) right
+    | Types.TTuple members -> List.fold_left go acc members
+    | Types.TRow_extend (_, field, rest) -> go (go acc field) rest
+    | Types.TTraits_extend (member, rest) -> go (go acc member) rest
+    | Types.TVar _ ->
+        error span "a reflected pattern contains an unresolved type variable"
+    | Types.TCon _ | Types.TBound _ | Types.TRow_empty | Types.TTraits_empty -> acc
+    | Types.TForall _ | Types.TQual _ -> acc
+  in
+  List.map snd (List.rev (go [] matched))
+
+(** The static subject of a TypeId match, when the scrutinee is syntactically [type tau]
+    (possibly annotated). *)
+let rec static_type_subject (expression : Typed_ast.expr) =
+  match expression.Typed_ast.node with
+  | Typed_ast.E_type (_, resolved, _) -> Some resolved
+  | Typed_ast.E_annot (inner, _) -> static_type_subject inner
+  | _ -> None
+
 let rec check_pattern_node ctx (pattern : Core_ast.pattern) expected =
   let at typ node = Typed_ast.at pattern.span typ node in
   match pattern.node with
@@ -1141,7 +1458,9 @@ let rec check_pattern_node ctx (pattern : Core_ast.pattern) expected =
       unify_at ctx ~span:pattern.span expected ty;
       let inner', bindings = check_pattern_node ctx inner ty in
       (at ty (Typed_ast.P_annot (inner', annotation)), bindings)
-  | Core_ast.P_type _ -> error pattern.span "type patterns are not part of Phase 1a"
+  | Core_ast.P_type _ ->
+      error pattern.span
+        "a type pattern is only valid in a match whose scrutinee is a TypeId"
   | Core_ast.P_tuple patterns ->
       let element_types =
         match Types.repr expected with
@@ -1406,7 +1725,15 @@ let rec infer_expr ctx (expr : Core_ast.expr) : Typed_ast.expr =
   match expr.node with
   | Core_ast.E_var qname ->
       let scheme = lookup_value ctx expr.span qname in
-      let body, slots = instantiate_use ctx ~span:expr.span scheme in
+      let pack =
+        match qname with
+        | ([ name ] | [ _; name ]) when String.equal (text name) "pack" ->
+            Option.exists
+              (fun builtin -> scheme == builtin)
+              (ctx.env.lookup_value [ "Core"; "pack" ])
+        | _ -> false
+      in
+      let body, slots = instantiate_use ~pack ctx ~span:expr.span scheme in
       evidence_apply expr.span slots (at body (Typed_ast.E_var qname)) body
   | Core_ast.E_con qname ->
       let scheme =
@@ -1430,8 +1757,13 @@ let rec infer_expr ctx (expr : Core_ast.expr) : Typed_ast.expr =
         (variant_ty ctx expr.span (Types.TRow_extend (name, unit_ty ctx expr.span, row)))
         (Typed_ast.E_variant name)
   | Core_ast.E_type typ ->
-      let resolved = resolve_type_unchecked ctx typ in
-      at (type_id_ty ctx expr.span) (Typed_ast.E_type (typ, resolved))
+      let resolved = resolve_type_id ctx typ in
+      require_type_id_domain expr.span resolved;
+      let _, slot =
+        enqueue_constraint ctx ~span:expr.span
+          (Types.CPred (type_rep_predicate ctx expr.span resolved))
+      in
+      at (type_id_ty ctx expr.span) (Typed_ast.E_type (typ, resolved, slot))
   | Core_ast.E_annot (inner, annotation) ->
       let ty = resolve_type ctx annotation in
       let inner' = check_scheme ctx inner ty in
@@ -1684,10 +2016,7 @@ and check_scheme ctx (expr : Core_ast.expr) scheme =
     let mapping =
       List.map
         (fun binder ->
-          let fresh =
-            Types.fresh_binder ~name:binder.Types.binder_name binder.Types.binder_kind
-          in
-          (binder.Types.binder_id, Types.TSkolem (fresh, ctx.st.level))
+          (binder.Types.binder_id, Types.skolem_from_binder ~level:ctx.st.level binder)
         )
         binders
     in
@@ -1747,8 +2076,11 @@ and check_scheme ctx (expr : Core_ast.expr) scheme =
 
 and infer_match ctx span scrutinee arms ~expected =
   let scrutinee' = infer_expr ctx scrutinee in
+  let subject = static_type_subject scrutinee' in
   let typed_arms =
-    List.map (fun arm -> check_arm ctx arm scrutinee'.Typed_ast.typ ~expected) arms
+    List.map
+      (fun arm -> check_arm ?subject ctx arm scrutinee'.Typed_ast.typ ~expected)
+      arms
   in
   let result_ty =
     match expected with
@@ -1770,9 +2102,12 @@ and infer_match ctx span scrutinee arms ~expected =
 
 and check_match ctx span scrutinee arms expected =
   let scrutinee' = infer_expr ctx scrutinee in
+  let subject = static_type_subject scrutinee' in
   let typed_arms =
     List.map
-      (fun arm -> check_arm ctx arm scrutinee'.Typed_ast.typ ~expected:(Some expected))
+      (fun arm ->
+        check_arm ?subject ctx arm scrutinee'.Typed_ast.typ ~expected:(Some expected)
+      )
       arms
   in
   Typed_ast.at span expected (Typed_ast.E_match (scrutinee', typed_arms))
@@ -1800,21 +2135,278 @@ and introduce_arm_vars ctx qvars =
   else
     let binders = quantifiers ctx qvars in
     let skolems =
-      List.map
-        (fun binder ->
-          Types.TSkolem
-            ( Types.fresh_binder ~name:binder.Types.binder_name binder.Types.binder_kind,
-              ctx.st.level
-            )
-        )
-        binders
+      List.map (fun binder -> Types.skolem_from_binder ~level:ctx.st.level binder) binders
     in
     let scope =
       List.map2 (fun binder skolem -> (binder.Types.binder_name, skolem)) binders skolems
     in
     ({ ctx with type_scope = scope @ ctx.type_scope }, scope)
 
-and check_arm ctx (arm : Core_ast.arm) scrutinee_ty ~expected =
+(** Dispatch a match branch: the unique [Any] unpacking shape, a [TypeId] reflection
+    branch (with the optional static subject [type tau]), or an ordinary pattern. *)
+and check_arm ?subject ctx (arm : Core_ast.arm) scrutinee_ty ~expected =
+  match any_unpack_pattern arm.arm_pattern with
+  | Some (qname, variable, payload)
+    when lookup_constructor_opt ctx qname = None && lookup_pattern_opt ctx qname = None ->
+      check_any_arm ctx arm scrutinee_ty variable payload ~expected
+  | _ ->
+      if is_type_id ctx scrutinee_ty then check_reflect_arm ?subject ctx arm ~expected
+      else check_ordinary_arm ctx arm scrutinee_ty ~expected
+
+(** [match type tau with | forall k. type (...) -> ...]. The branch introduces rigid
+    binders for its own quantified type variables, refines the static subject when one is
+    available, injects one [TypeRep] dictionary per binder and checks the body under the
+    usual anti-escape lock. *)
+and check_reflect_arm ?subject ctx (arm : Core_ast.arm) ~expected =
+  let arm =
+    let stripped = strip_pattern_annotation arm.arm_pattern in
+    if stripped == arm.arm_pattern then arm else { arm with arm_pattern = stripped }
+  in
+  match arm.arm_pattern.Core_ast.node with
+  | Core_ast.P_type type_pattern ->
+      let pattern = arm.arm_pattern in
+      let saved_givens = ctx.st.givens in
+      Fun.protect
+        ~finally:(fun () -> ctx.st.givens <- saved_givens)
+        (fun () ->
+          let saved_level = ctx.st.level and saved_lock = ctx.st.lock in
+          ctx.st.level <- saved_level + 1;
+          ctx.st.lock <- saved_level + 1;
+          let declared = List.map (fun (name, _) -> text name) arm.arm_vars in
+          List.iter
+            (fun name ->
+              if not (List.mem name declared) then
+                error pattern.span
+                  "type variable '%s' in a reflected pattern must be bound by this \
+                   branch's forall"
+                  name
+            )
+            (raw_type_vars [] type_pattern);
+          let used = raw_type_vars [] type_pattern in
+          List.iter
+            (fun name ->
+              if not (List.mem name used) then
+                error pattern.span "branch type variable '%s' is not bound by its pattern"
+                  name
+            )
+            declared;
+          let qvars = arm.arm_vars in
+          let qvars =
+            match (subject, bare_type_variable type_pattern) with
+            | Some subject, Some bare ->
+                let raw_kind = core_kind_of_types (Types.kind_of subject) in
+                List.map
+                  (fun ((name, kind) as qvar) ->
+                    if String.equal (text name) bare then
+                      match kind with None -> (name, Some raw_kind) | Some _ -> qvar
+                    else qvar
+                  )
+                  qvars
+            | None, Some _ ->
+                error pattern.span
+                  "a bare reflected type binder requires a scrutinee of the form 'type τ'"
+            | _ -> qvars
+          in
+          let inferred =
+            kind_guard (fun () ->
+                Kind.infer_pattern_binders ~scope:[] ~env:ctx.env.kinds ~span:pattern.span
+                  ~roots:[ type_pattern ] ~qvars
+            )
+          in
+          let binders =
+            List.map (fun (name, kind) -> Types.fresh_binder ~name kind) inferred
+          in
+          let skolems =
+            List.map
+              (fun binder -> Types.skolem_from_binder ~level:ctx.st.level binder)
+              binders
+          in
+          let scope =
+            List.map2
+              (fun binder skolem -> (binder.Types.binder_name, skolem))
+              binders skolems
+          in
+          let ctx_branch =
+            {
+              ctx with
+              type_scope = scope @ ctx.type_scope;
+              equations = ref !(ctx.equations);
+            }
+          in
+          let inherited = List.length !(ctx_branch.equations) in
+          let matched =
+            kind_guard (fun () ->
+                Kind.resolve_type_id ~scope:ctx_branch.type_scope ctx.env.kinds
+                  type_pattern
+            )
+          in
+          require_type_id_domain pattern.span matched;
+          validate_reflect_shape pattern.span matched;
+          let matched_kind = Types.kind_of matched in
+          Option.iter
+            (fun subject ->
+              if not (Types.equal_kind (Types.kind_of subject) matched_kind) then
+                error pattern.span
+                  "reflected pattern %s has kind %s but the matched TypeId has kind %s"
+                  (Types.show matched)
+                  (Types.show_kind matched_kind)
+                  (Types.show_kind (Types.kind_of subject));
+              unify_refining ctx_branch ~span:pattern.span subject matched
+            )
+            subject;
+          let allowed =
+            List.filter_map
+              (function
+                | Types.TSkolem (binder, _) -> Some binder.Types.binder_id | _ -> None
+                )
+              skolems
+          in
+          let evidence =
+            collect_reflect_evidence ctx_branch pattern.span ~allowed matched
+          in
+          let typed =
+            Typed_ast.at pattern.span matched
+              (Typed_ast.P_reflect
+                 {
+                   reflect_typ = matched;
+                   reflect_kind = matched_kind;
+                   reflect_subject = Option.map Types.kind_of subject;
+                   reflect_evidence = evidence;
+                 }
+              )
+          in
+          let body =
+            check_branch_body ctx ctx_branch ~saved_level ~inherited pattern.span
+              arm.arm_body ~expected ~locals:[]
+          in
+          ctx.st.level <- saved_level;
+          ctx.st.lock <- saved_lock;
+          solve_wanted ctx ~final:false;
+          { Typed_ast.arm_vars = arm.arm_vars; arm_pattern = typed; arm_body = body }
+        )
+  | Core_ast.P_wild | Core_ast.P_var _ ->
+      check_ordinary_arm ctx arm (type_id_ty ctx arm.arm_pattern.span) ~expected
+  | _ ->
+      error arm.arm_pattern.span
+        "only [type ...] patterns, wildcards or variables can match a TypeId value"
+
+(** [Any (type t, payload)]: open the existential, inject [TypeRep t], [Persist t], every
+    statically known protocol dictionary and the residual [Impls t r] row dictionary. *)
+and check_any_arm ctx (arm : Core_ast.arm) scrutinee_ty variable payload ~expected =
+  let pattern = arm.arm_pattern in
+  let saved_givens = ctx.st.givens in
+  Fun.protect
+    ~finally:(fun () -> ctx.st.givens <- saved_givens)
+    (fun () ->
+      let saved_level = ctx.st.level and saved_lock = ctx.st.lock in
+      ctx.st.level <- saved_level + 1;
+      ctx.st.lock <- saved_level + 1;
+      let variable_name =
+        match bare_type_variable variable with
+        | Some name -> name
+        | None ->
+            error pattern.span
+              "Any unpacking requires a bare type variable: Any (type t, x)"
+      in
+      let declared = List.map (fun (name, _) -> text name) arm.arm_vars in
+      if declared <> [ variable_name ] then
+        error pattern.span
+          "Any unpacking must quantify exactly the existential type variable '%s'"
+          variable_name;
+      ( match
+          List.find_opt
+            (fun (other, _) -> String.equal (text other) variable_name)
+            arm.arm_vars
+        with
+      | Some ((_, Some _) as qvar) ->
+          let resolved_kind =
+            match quantifiers ctx [ qvar ] with
+            | binder :: _ -> binder.Types.binder_kind
+            | [] -> Types.KType
+          in
+          if not (Types.equal_kind resolved_kind Types.KType) then
+            error pattern.span
+              "the Any existential type variable '%s' must have kind Type" variable_name
+      | _ -> ()
+      );
+      let binder = Types.fresh_binder ~name:variable_name Types.KType in
+      let skolem = Types.skolem_from_binder ~level:ctx.st.level binder in
+      let ctx_branch =
+        {
+          ctx with
+          type_scope = (variable_name, skolem) :: ctx.type_scope;
+          equations = ref !(ctx.equations);
+        }
+      in
+      let inherited = List.length !(ctx_branch.equations) in
+      let row =
+        match prim_app_arg ctx "Any" (top ctx scrutinee_ty) with
+        | Some row -> row
+        | None ->
+            error pattern.span "Any unpacking requires a value of type Any; found %s"
+              (Types.show scrutinee_ty)
+      in
+      let rep_id = Evidence.fresh_var () in
+      add_given ctx_branch
+        (Types.CPred (type_rep_predicate ctx pattern.span skolem))
+        (Evidence.Ev_var rep_id);
+      add_given ctx_branch
+        (Types.CPred (persist_predicate ctx pattern.span skolem))
+        Evidence.Ev_zero;
+      (* The solver projects members and the residual only if the branch uses them.
+         Repacking under the original row uses this dictionary unchanged. *)
+      let dicts_id = Evidence.fresh_var () in
+      add_given ctx_branch
+        (Types.CPred (impls_predicate ctx pattern.span skolem row))
+        (Evidence.Ev_var dicts_id);
+      let payload', bindings = check_pattern_node ctx_branch payload skolem in
+      let typed =
+        Typed_ast.at pattern.span scrutinee_ty
+          (Typed_ast.P_any
+             { any_rep = rep_id; any_dicts = dicts_id; any_payload = payload' }
+          )
+      in
+      let body =
+        check_branch_body ctx ctx_branch ~saved_level ~inherited pattern.span arm.arm_body
+          ~expected ~locals:bindings
+      in
+      ctx.st.level <- saved_level;
+      ctx.st.lock <- saved_lock;
+      solve_wanted ctx ~final:false;
+      { Typed_ast.arm_vars = arm.arm_vars; arm_pattern = typed; arm_body = body }
+    )
+
+(** Shared branch body checking: an unknown result cannot depend on a fresh local type
+    equation, and no branch-local skolem may escape into the result. *)
+and check_branch_body ctx ctx_branch ~saved_level ~inherited span body_ast ~expected
+    ~locals =
+  let result_unknown =
+    match expected with
+    | None -> true
+    | Some ty -> (
+        match top ctx ty with Types.TVar _ -> true | _ -> false
+      )
+  in
+  if result_unknown && List.length !(ctx_branch.equations) > inherited then
+    error span "a pattern with a local type equality requires a known result type";
+  let ctx_body =
+    { ctx_branch with locals = locals @ ctx_branch.locals; mono_local = true }
+  in
+  let body =
+    match expected with
+    | Some ty when not result_unknown -> check_expr ctx_body body_ast ty
+    | _ -> infer_expr ctx_body body_ast
+  in
+  if result_unknown then
+    Option.iter
+      (fun ty -> unify_at ctx ~span:body_ast.Core_ast.span ty body.Typed_ast.typ)
+      expected;
+  if has_skolem_from (saved_level + 1) body.Typed_ast.typ then
+    error body_ast.Core_ast.span
+      "a local existential or branch type variable escapes its match arm";
+  body
+
+and check_ordinary_arm ctx (arm : Core_ast.arm) scrutinee_ty ~expected =
   let saved_givens = ctx.st.givens in
   Fun.protect
     ~finally:(fun () -> ctx.st.givens <- saved_givens)
@@ -1991,6 +2583,7 @@ let make_context env =
         solver = Solver.create env.solver;
         wanted = [];
         givens = [];
+        pack_rows = [];
       };
     locals = [];
     module_bindings = [];
@@ -2017,8 +2610,7 @@ let check_method env ?(type_scope = []) ~givens ~scheme expr =
       (fun (name, typ) (scope, mapping) ->
         match Types.repr typ with
         | Types.TBound binder ->
-            let fresh = Types.fresh_binder ~name binder.binder_kind in
-            let skolem = Types.TSkolem (fresh, ctx.st.level) in
+            let skolem = Types.skolem_from_binder ~level:ctx.st.level binder in
             ((name, skolem) :: scope, (binder.binder_id, skolem) :: mapping)
         | _ -> ((name, typ) :: scope, mapping)
       )
@@ -2032,7 +2624,7 @@ let check_method env ?(type_scope = []) ~givens ~scheme expr =
       givens;
   let ctx = { ctx with type_scope } in
   let typed = check_scheme ctx expr (Types.subst mapping scheme) in
-  settle ctx ~final:true;
+  settle ctx ~final:true ~observable:[ typed.Typed_ast.typ ];
   typed
 
 let typed_binding (input : binding_input) value scheme =
@@ -2081,7 +2673,8 @@ let check_group env ~recursive inputs =
             inputs modes
         in
         ctx.st.level <- 0;
-        settle ctx ~final:true;
+        settle ctx ~final:true
+          ~observable:(List.map (fun value -> value.Typed_ast.typ) values);
         List.map2
           (fun input (mode, value) ->
             let expansive = not (nonexpansive input.binding.Core_ast.bind_value) in
@@ -2102,7 +2695,7 @@ let check_group env ~recursive inputs =
               in
               let value = check_mode ctx_acc input.binding.Core_ast.bind_value mode in
               ctx.st.level <- 0;
-              settle ctx_acc ~final:true;
+              settle ctx_acc ~final:true ~observable:[ value.Typed_ast.typ ];
               let expansive = not (nonexpansive input.binding.Core_ast.bind_value) in
               let scheme =
                 mode_scheme ctx_acc ~level:0 ~expansive ~mono:false value mode
@@ -2159,7 +2752,7 @@ let check_pattern env span params result result_rhs =
           parameter_names
       in
       ctx.st.level <- 0;
-      settle ctx ~final:true;
+      settle ctx ~final:true ~observable:[ matched ];
       ( { pattern_scheme = build_scheme arguments; bidirectional = true },
         Typed_ast.Synonym typed
       )
@@ -2194,7 +2787,7 @@ let check_pattern env span params result result_rhs =
           | _ -> error span "a view pattern must return a tuple matching its arguments"
       in
       ctx.st.level <- 0;
-      settle ctx ~final:true;
+      settle ctx ~final:true ~observable:[ matched ];
       ( { pattern_scheme = build_scheme arguments; bidirectional = false },
         Typed_ast.View (partial, typed)
       )

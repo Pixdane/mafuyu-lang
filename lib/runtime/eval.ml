@@ -316,6 +316,39 @@ let primitives ~print ~call =
          Value.VString (Buffer.contents buffer)
        )
     );
+  add "%pack"
+    (Value.VFun3
+       (fun rep dicts payload ->
+         let rep = Value.as_typerep "pack" rep in
+         Value.any rep (Value.row_dict_entries dicts) payload
+       )
+    );
+  add "%type_id_eq"
+    (Value.VFun2
+       (fun left right ->
+         Value.VBool
+           (Value.TypeRep.equal
+              (Value.as_typerep "type_id_eq" left)
+              (Value.as_typerep "type_id_eq" right)
+           )
+       )
+    );
+  add "%type_id_cmp"
+    (Value.VFun2
+       (fun left right ->
+         Value.VInt
+           (Value.TypeRep.compare
+              (Value.as_typerep "type_id_cmp" left)
+              (Value.as_typerep "type_id_cmp" right)
+           )
+       )
+    );
+  add "%type_id_show"
+    (Value.VFun1
+       (fun value ->
+         Value.VString (Value.TypeRep.show (Value.as_typerep "type_id_show" value))
+       )
+    );
   add "%ref_new" (Value.VFun1 (fun value -> Value.VRef (ref value)));
   add "%ref_get"
     (Value.VFun1
@@ -367,6 +400,35 @@ let test_passes test value =
       match value with Value.VVariant { tag = actual; _ } -> actual = tag | _ -> false
     )
   | D.Poly_is symbol -> Value.poly_matches symbol value
+  | D.Typerep_is_con stamp -> (
+      match value with
+      | Value.VTypeRep rep -> (
+          match Value.TypeRep.desc rep with
+          | Value.TypeRep.RCon constructor -> constructor.stamp = stamp
+          | _ -> false
+        )
+      | _ -> false
+    )
+  | D.Typerep_is_app -> (
+      match value with
+      | Value.VTypeRep rep -> (
+          match Value.TypeRep.desc rep with Value.TypeRep.RApp _ -> true | _ -> false
+        )
+      | _ -> false
+    )
+  | D.Typerep_is_row_type labels -> (
+      match value with
+      | Value.VTypeRep rep -> (
+          match Value.TypeRep.desc rep with
+          | Value.TypeRep.RRowType fields ->
+              List.length labels = Array.length fields
+              && List.for_all2
+                   (fun label (name, _) -> String.equal (Symbol.text label) name)
+                   labels (Array.to_list fields)
+          | _ -> false
+        )
+      | _ -> false
+    )
 
 let variant_payload span value =
   match value with
@@ -406,6 +468,19 @@ let project span projection value =
   | D.Payload -> variant_payload span value
   | D.Row_rest labels -> protected span (fun () -> Value.remove_fields value labels)
   | D.Peel label -> protected span (fun () -> Value.peel label value)
+  | D.Typerep_app_fun -> protected span (fun () -> Value.typerep_app_fun value)
+  | D.Typerep_app_arg -> protected span (fun () -> Value.typerep_app_arg value)
+  | D.Typerep_row_item index ->
+      protected span (fun () -> Value.typerep_row_item index value)
+  | D.Typerep_row_type_field label ->
+      protected span (fun () -> Value.typerep_row_type_field label value)
+  | D.Typerep_row_type_rest label ->
+      protected span (fun () -> Value.typerep_row_type_rest label value)
+  | D.Any_rep -> protected span (fun () -> Value.any_rep value)
+  | D.Any_dicts -> protected span (fun () -> Value.any_dicts value)
+  | D.Any_payload -> protected span (fun () -> Value.any_payload value)
+  | D.Typerep_row_proto_remove _ ->
+      runtime_error span "protocol row removal is an expression, not a projection"
 
 let negate span value =
   match value with
@@ -630,6 +705,110 @@ and loop = function
           loop
             (Return
                (protected span (fun () -> Value.row_dict_rest label row), continuation)
+            )
+      | Anf.Typerep_con (stamp, name) ->
+          loop (Return (Value.typerep_con stamp name, continuation))
+      | Anf.Typerep_app (function_atom, argument_atom) ->
+          let function_ = eval_atom span env function_atom in
+          let argument = eval_atom span env argument_atom in
+          loop
+            (Return
+               ( protected span (fun () -> Value.typerep_app function_ argument),
+                 continuation
+               )
+            )
+      | Anf.Typerep_row_type fields ->
+          let fields =
+            Array.map
+              (fun (label, atom) -> (Symbol.text label, eval_atom span env atom))
+              fields
+          in
+          loop
+            (Return
+               (protected span (fun () -> Value.typerep_row_type fields), continuation)
+            )
+      | Anf.Typerep_row_proto elements ->
+          let elements = Array.map (eval_atom span env) elements in
+          loop
+            (Return
+               (protected span (fun () -> Value.typerep_row_proto elements), continuation)
+            )
+      | Anf.Typerep_row_type_extend (label, field_atom, tail_atom) ->
+          let field = eval_atom span env field_atom in
+          let tail = eval_atom span env tail_atom in
+          loop
+            (Return
+               ( protected span (fun () -> Value.typerep_row_type_extend label field tail),
+                 continuation
+               )
+            )
+      | Anf.Typerep_row_proto_extend (proto_atom, tail_atom) ->
+          let proto = eval_atom span env proto_atom in
+          let tail = eval_atom span env tail_atom in
+          loop
+            (Return
+               ( protected span (fun () -> Value.typerep_row_proto_extend proto tail),
+                 continuation
+               )
+            )
+      | Anf.Typerep_same (left_atom, right_atom) ->
+          let left = eval_atom span env left_atom in
+          let right = eval_atom span env right_atom in
+          loop
+            (Return
+               ( Value.VBool (protected span (fun () -> Value.typerep_same left right)),
+                 continuation
+               )
+            )
+      | Anf.Proto_dict_empty -> loop (Return (Value.proto_dict_empty, continuation))
+      | Anf.Proto_dict_extend (proto_atom, entry_atom, tail_atom) ->
+          let proto = eval_atom span env proto_atom in
+          let entry = eval_atom span env entry_atom in
+          let tail = eval_atom span env tail_atom in
+          loop
+            (Return
+               ( protected span (fun () ->
+                     Value.proto_dict_extend
+                       (Value.as_typerep "protocol row extension" proto)
+                       entry tail
+                 ),
+                 continuation
+               )
+            )
+      | Anf.Proto_dict_find (proto_atom, dict_atom) ->
+          let proto = eval_atom span env proto_atom in
+          let dict = eval_atom span env dict_atom in
+          loop
+            (Return
+               ( protected span (fun () ->
+                     Value.proto_dict_find
+                       (Value.as_typerep "protocol row lookup" proto)
+                       dict
+                 ),
+                 continuation
+               )
+            )
+      | Anf.Proto_dict_remove (proto_atom, dict_atom) ->
+          let proto = eval_atom span env proto_atom in
+          let dict = eval_atom span env dict_atom in
+          loop
+            (Return
+               ( protected span (fun () ->
+                     Value.proto_dict_remove
+                       (Value.as_typerep "protocol row removal" proto)
+                       dict
+                 ),
+                 continuation
+               )
+            )
+      | Anf.Typerep_row_proto_remove (proto_atom, row_atom) ->
+          let proto = eval_atom span env proto_atom in
+          let row = eval_atom span env row_atom in
+          loop
+            (Return
+               ( protected span (fun () -> Value.typerep_row_proto_remove proto row),
+                 continuation
+               )
             )
       | Anf.Poly (label, payload) ->
           loop (Return (Value.poly label (eval_atom span env payload), continuation))

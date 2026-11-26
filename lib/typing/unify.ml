@@ -66,6 +66,8 @@ let rec kind_of equations t =
   | TForall (_, body) | TQual (_, body) -> kind_of equations body
   | TRow_empty -> KRow
   | TRow_extend _ -> KRow
+  | TTraits_empty -> KTraits
+  | TTraits_extend _ -> KTraits
 
 let kind_is equations t expected = equal_kind (kind_of equations t) expected
 
@@ -86,6 +88,9 @@ let rec occurs equations tv t =
       || List.exists (exists_constraint_type (occurs equations tv)) constraints
   | TRow_empty -> false
   | TRow_extend (_, field, rest) -> occurs equations tv field || occurs equations tv rest
+  | TTraits_empty -> false
+  | TTraits_extend (member, rest) ->
+      occurs equations tv member || occurs equations tv rest
 
 (** Metavariables only bind monotypes: nested quantifiers and evidence-bearing types must
     be checked explicitly rather than captured by a metavariable. *)
@@ -98,6 +103,9 @@ let rec contains_forall equations t =
   | TForall _ | TQual _ -> true
   | TRow_extend (_, field, rest) ->
       contains_forall equations field || contains_forall equations rest
+  | TTraits_empty -> false
+  | TTraits_extend (member, rest) ->
+      contains_forall equations member || contains_forall equations rest
 
 (** A [TBound] only has meaning inside the [TForall] that introduces it. Unifying two
     quantified schemes substitutes both bodies with shared bound variables; a free
@@ -116,6 +124,9 @@ let rec contains_bound equations t =
       || List.exists (exists_constraint_type (contains_bound equations)) constraints
   | TRow_extend (_, field, rest) ->
       contains_bound equations field || contains_bound equations rest
+  | TTraits_empty -> false
+  | TTraits_extend (member, rest) ->
+      contains_bound equations member || contains_bound equations rest
 
 (** A skolem created in a deeper scope (higher level) must not be captured by a
     metavariable from an outer scope. *)
@@ -137,6 +148,10 @@ let rec has_escaping_skolem equations ~level t =
   | TRow_extend (_, field, rest) ->
       has_escaping_skolem equations ~level field
       || has_escaping_skolem equations ~level rest
+  | TTraits_empty -> false
+  | TTraits_extend (member, rest) ->
+      has_escaping_skolem equations ~level member
+      || has_escaping_skolem equations ~level rest
 
 (** Rémy level propagation: every free metavariable in the candidate is lowered to at most
     the level of the variable being bound. *)
@@ -157,6 +172,10 @@ let rec lower_levels equations ~target t =
       lower_levels equations ~target body
   | TRow_extend (_, field, rest) ->
       lower_levels equations ~target field;
+      lower_levels equations ~target rest
+  | TTraits_empty -> ()
+  | TTraits_extend (member, rest) ->
+      lower_levels equations ~target member;
       lower_levels equations ~target rest
 
 (* ------------------------------------------------------------------ *)
@@ -186,8 +205,8 @@ let rec includes_constraint_kind = function
 let app_kinds_ok equations f x =
   let argument_kind = kind_of equations x in
   match deref equations f with
-  | TCon info when is_core "Coercible" info || is_core "TypeRep" info ->
-      not (includes_constraint_kind argument_kind)
+  | TCon info when is_core "TypeRep" info -> not (equal_kind argument_kind KConstraint)
+  | TCon info when is_core "Coercible" info -> not (includes_constraint_kind argument_kind)
   | _ -> (
       match kind_of equations f with
       | KArrow (parameter, _) -> equal_kind parameter argument_kind
@@ -209,6 +228,158 @@ let row_node_ok equations row =
   | _ -> false
 
 (* ------------------------------------------------------------------ *)
+(* Protocol rows ([Row RProto])                                        *)
+(* ------------------------------------------------------------------ *)
+
+(** Flatten a protocol row into its ground member prefix and residual tail. *)
+let rec flatten_traits equations t =
+  match deref equations t with
+  | TTraits_extend (member, rest) ->
+      let members, tail = flatten_traits equations rest in
+      (member :: members, tail)
+  | tail -> ([], tail)
+
+(** Protocol members are closed ground constraint constructors: no type variables,
+    metavariables or rigid constants may occur inside them. *)
+let rec proto_closed equations t =
+  match deref equations t with
+  | TVar _ | TBound _ | TSkolem _ | TForall _ | TQual _ -> false
+  | TCon _ | TRow_empty | TTraits_empty -> true
+  | TApp (f, x) | TArrow (f, x) -> proto_closed equations f && proto_closed equations x
+  | TTuple elements -> List.for_all (proto_closed equations) elements
+  | TRow_extend (_, field, rest) ->
+      proto_closed equations field && proto_closed equations rest
+  | TTraits_extend (member, rest) ->
+      proto_closed equations member && proto_closed equations rest
+
+let builtin_protocol_names = [ "TypeRep"; "Coercible"; "Persist"; "Impls"; "RowFields" ]
+
+let protocol_member_kind_ok equations member =
+  let kind = kind_of equations member in
+  equal_kind kind (KArrow (KType, KConstraint)) || equal_kind kind KConstraint
+
+let proto_member_ok equations member =
+  let head_ok =
+    match Types.spine (deref equations member) with
+    | TCon info, _ ->
+        not
+          (String.equal info.origin_module "Core"
+          && List.exists (String.equal info.name) builtin_protocol_names
+          )
+    | _ -> true
+  in
+  head_ok && protocol_member_kind_ok equations member && proto_closed equations member
+
+let proto_members_distinct members =
+  let rec go = function
+    | [] -> true
+    | member :: rest -> (not (List.exists (Types.equal member) rest)) && go rest
+  in
+  go members
+
+let proto_members_ok equations members =
+  List.for_all (proto_member_ok equations) members && proto_members_distinct members
+
+let proto_row_tail_ok equations tail =
+  match deref equations tail with
+  | TTraits_empty -> true
+  | TVar tv -> equal_kind tv.kind KTraits
+  | TBound b -> equal_kind b.binder_kind KTraits
+  | TSkolem (b, _) -> equal_kind b.binder_kind KTraits
+  | _ -> false
+
+let lacks_contains lacks member = List.exists (Types.equal member) lacks
+
+let lacks_intersects lacks members =
+  List.exists (fun member -> lacks_contains lacks member) members
+
+let merge_proto_lacks (target : tvar) (source : t list) =
+  let fresh =
+    List.filter (fun member -> not (lacks_contains target.proto_lacks member)) source
+  in
+  if fresh <> [] then set_proto_lacks target (target.proto_lacks @ fresh)
+
+let same_protocol_set left right =
+  List.length left = List.length right
+  && List.for_all (fun member -> List.exists (Types.equal member) right) left
+
+(** First guard: a flattened row [{P1..Pk | tl}] records that its residual tail can never
+    contain those protocols. A touchable tail absorbs the restriction through the Trail; a
+    rigid tail must already declare it in [lacks_given]; an outer untouchable tail is left
+    untouched (the equation is deferred by the caller). *)
+let record_prefix_lacks ~gadt_level equations members tail =
+  match deref equations tail with
+  | TTraits_empty -> None
+  | TVar tv ->
+      if tv.level >= gadt_level then merge_proto_lacks tv members;
+      None
+  | TBound binder | TSkolem (binder, _) ->
+      let missing =
+        List.filter (fun member -> not (lacks_contains binder.proto_lacks member)) members
+      in
+      if missing = [] then None
+      else
+        Some
+          (Printf.sprintf "rigid protocol row %s lacks the declared protocols %s"
+             binder.binder_name
+             (String.concat ", " (List.map Types.show missing))
+          )
+  | _ -> Some "not a protocol row"
+
+type proto_binding = Proto_ready | Proto_defer | Proto_refuse of string
+
+(** Second guard: binding a touchable protocol metavariable to a flattened row
+    [{Q1..Qm | tl}]. The member prefix is checked against the variable's [proto_lacks];
+    the tail decides how the restriction propagates. *)
+let check_proto_binding ~gadt_level equations (tv : tvar) candidate =
+  let members, tail = flatten_traits equations candidate in
+  if not (proto_members_ok equations members) then
+    Proto_refuse "ill-formed protocol row on the right-hand side"
+  else
+    match List.find_opt (fun member -> lacks_contains tv.proto_lacks member) members with
+    | Some member ->
+        Proto_refuse
+          (Printf.sprintf "protocol %s is forbidden by the lacks set of ?%d"
+             (Types.show member) tv.id
+          )
+    | None -> (
+        match tail with
+        | TTraits_empty -> Proto_ready
+        | TVar other ->
+            if other.id = tv.id then Proto_refuse "protocol row unification would loop"
+            else if other.level < gadt_level then
+              (* An outer untouchable tail must not be modified. It may proceed when it
+                 already records every restriction this binding would impose. *)
+              if
+                List.for_all
+                  (fun member -> lacks_contains other.proto_lacks member)
+                  (tv.proto_lacks @ members)
+              then Proto_ready
+              else Proto_defer
+            else begin
+              (* The candidate's own prefix also becomes forbidden in its residual tail. *)
+              merge_proto_lacks other members;
+              merge_proto_lacks other tv.proto_lacks;
+              Proto_ready
+            end
+        | TBound binder | TSkolem (binder, _) ->
+            let required = tv.proto_lacks @ members in
+            let missing =
+              List.filter
+                (fun member -> not (lacks_contains binder.proto_lacks member))
+                required
+            in
+            if missing = [] then Proto_ready
+            else
+              Proto_refuse
+                (Printf.sprintf "rigid protocol row %s lacks the declaration's %s"
+                   binder.binder_name
+                   (String.concat ", " (List.map Types.show missing))
+                )
+        | _ -> Proto_refuse "not a protocol row"
+      )
+
+(* ------------------------------------------------------------------ *)
 (* Unification proper                                                  *)
 (* ------------------------------------------------------------------ *)
 
@@ -221,6 +392,10 @@ let rec unify_t ~gadt_level equations a b =
       else if x.level >= y.level then bind_var ~gadt_level equations x (TVar y)
       else bind_var ~gadt_level equations y (TVar x)
   | TVar x, other | other, TVar x -> bind_var ~gadt_level equations x other
+  | (TTraits_empty | TTraits_extend _), other when kind_is equations other KTraits ->
+      unify_traits ~gadt_level equations a b
+  | other, (TTraits_empty | TTraits_extend _) when kind_is equations other KTraits ->
+      unify_traits ~gadt_level equations a b
   | TCon left, TCon right ->
       if left.stamp = right.stamp then Done
       else
@@ -312,11 +487,150 @@ and bind_var ~gadt_level equations tv candidate =
          (Types.show candidate)
       )
   else if tv.level < gadt_level then Stuck
+  else if equal_kind tv.kind KTraits then (
+    match check_proto_binding ~gadt_level equations tv candidate with
+    | Proto_refuse message -> Conflict message
+    | Proto_defer -> Stuck
+    | Proto_ready ->
+        lower_levels equations ~target:tv.level candidate;
+        set_link tv candidate;
+        Done
+  )
   else begin
     lower_levels equations ~target:tv.level candidate;
     set_link tv candidate;
     Done
   end
+
+and unify_traits ~gadt_level equations a b =
+  let members_a, tail_a = flatten_traits equations a in
+  let members_b, tail_b = flatten_traits equations b in
+  if not (proto_members_ok equations members_a && proto_members_ok equations members_b)
+  then
+    Conflict
+      (Printf.sprintf "ill-formed protocol row %s ~ %s" (Types.show a) (Types.show b))
+  else if not (proto_row_tail_ok equations tail_a && proto_row_tail_ok equations tail_b)
+  then
+    Conflict (Printf.sprintf "not a protocol row: %s ~ %s" (Types.show a) (Types.show b))
+  else
+    match record_prefix_lacks ~gadt_level equations members_a tail_a with
+    | Some message -> Conflict message
+    | None -> (
+        match record_prefix_lacks ~gadt_level equations members_b tail_b with
+        | Some message -> Conflict message
+        | None -> (
+            (* Remove members present on both sides; the equation left is
+       [rem_a ∪ tail_a = rem_b ∪ tail_b] with disjoint [rem_a] and [rem_b]. *)
+            let rem_a =
+              List.filter (fun m -> not (List.exists (Types.equal m) members_b)) members_a
+            in
+            let rem_b =
+              List.filter (fun m -> not (List.exists (Types.equal m) members_a)) members_b
+            in
+            let both_empty = rem_a = [] && rem_b = [] in
+            let subset_conflict () =
+              Conflict
+                (Printf.sprintf "traits row %s is not a subset of %s" (Types.show a)
+                   (Types.show b)
+                )
+            in
+            match (tail_a, tail_b) with
+            | TTraits_empty, TTraits_empty ->
+                if both_empty then Done
+                else
+                  Conflict
+                    (Printf.sprintf "closed protocol rows differ: %s vs %s" (Types.show a)
+                       (Types.show b)
+                    )
+            | TVar left, TVar right when left.id = right.id ->
+                if both_empty then Done
+                else
+                  Conflict
+                    (Printf.sprintf "same-tail protocol rows differ: %s vs %s"
+                       (Types.show a) (Types.show b)
+                    )
+            | TVar left, TVar right ->
+                let left_touchable = left.level >= gadt_level in
+                let right_touchable = right.level >= gadt_level in
+                if left_touchable && right_touchable then begin
+                  let fresh_var =
+                    match (fresh ~level:(min left.level right.level) KTraits : t) with
+                    | TVar (tv : tvar) -> tv
+                    | _ -> assert false
+                  in
+                  merge_proto_lacks fresh_var left.proto_lacks;
+                  merge_proto_lacks fresh_var right.proto_lacks;
+                  seq
+                    (bind_var ~gadt_level equations left
+                       (trait_row rem_b (TVar fresh_var))
+                    )
+                    (fun () ->
+                      bind_var ~gadt_level equations right
+                        (trait_row rem_a (TVar fresh_var))
+                    )
+                end
+                else if left_touchable || right_touchable then begin
+                  (* Exactly one side is touchable: its prefix must already be covered by the
+             other side, and its tail absorbs the other side's residual prefix. *)
+                  let touchable, rem_touchable, untouchable, rem_untouchable =
+                    if left_touchable then (left, rem_a, right, rem_b)
+                    else (right, rem_b, left, rem_a)
+                  in
+                  if rem_touchable <> [] then
+                    if lacks_intersects untouchable.proto_lacks rem_touchable then
+                      Conflict
+                        (Printf.sprintf
+                           "protocol %s is forbidden by the outer untouchable row's \
+                            lacks set"
+                           (Types.show (List.hd rem_touchable))
+                        )
+                    else Stuck
+                  else
+                    bind_var ~gadt_level equations touchable
+                      (trait_row rem_untouchable (TVar untouchable))
+                end
+                else if
+                  lacks_intersects left.proto_lacks rem_b
+                  || lacks_intersects right.proto_lacks rem_a
+                then Conflict "outer protocol rows disagree with a recorded lacks set"
+                else Stuck
+            | TVar var, (TBound _ | TSkolem _) | (TBound _ | TSkolem _), TVar var ->
+                let var_first = match tail_a with TVar _ -> true | _ -> false in
+                let rem_var, rem_rigid, rigid =
+                  if var_first then (rem_a, rem_b, tail_b) else (rem_b, rem_a, tail_a)
+                in
+                if var.level < gadt_level then Stuck
+                else if rem_var <> [] then subset_conflict ()
+                else bind_var ~gadt_level equations var (trait_row rem_rigid rigid)
+            | TVar var, TTraits_empty | TTraits_empty, TVar var ->
+                let var_first = match tail_a with TVar _ -> true | _ -> false in
+                let rem_var, rem_other =
+                  if var_first then (rem_a, rem_b) else (rem_b, rem_a)
+                in
+                if var.level < gadt_level then Stuck
+                else if rem_var <> [] then subset_conflict ()
+                else bind_var ~gadt_level equations var (trait_row rem_other TTraits_empty)
+            | (TBound left, TBound right | TSkolem (left, _), TSkolem (right, _))
+              when left.binder_id = right.binder_id ->
+                if both_empty then Done
+                else
+                  Conflict
+                    (Printf.sprintf
+                       "protocol rows with the same rigid tail differ: %s vs %s"
+                       (Types.show a) (Types.show b)
+                    )
+            | (TBound _ | TSkolem _), _ | _, (TBound _ | TSkolem _) ->
+                Conflict
+                  (Printf.sprintf "rigid protocol row %s does not match %s" (Types.show a)
+                     (Types.show b)
+                  )
+            | _ ->
+                Conflict
+                  (Printf.sprintf "cannot unify protocol rows %s and %s" (Types.show a)
+                     (Types.show b)
+                  )
+          )
+      )
 
 and unify_foralls ~gadt_level equations binders_a body_a binders_b body_b =
   if List.length binders_a <> List.length binders_b then
@@ -327,10 +641,13 @@ and unify_foralls ~gadt_level equations binders_a body_a binders_b body_b =
       | [], [] -> Some (mapping_a, mapping_b)
       | left_binder :: left_rest, right_binder :: right_rest ->
           if not (equal_kind left_binder.binder_kind right_binder.binder_kind) then None
+          else if not (same_protocol_set left_binder.proto_lacks right_binder.proto_lacks)
+          then None
           else
             let shared =
               fresh_binder ~name:left_binder.binder_name left_binder.binder_kind
             in
+            shared.proto_lacks <- left_binder.proto_lacks;
             pair
               ((left_binder.binder_id, TBound shared) :: mapping_a)
               ((right_binder.binder_id, TBound shared) :: mapping_b)
@@ -338,7 +655,7 @@ and unify_foralls ~gadt_level equations binders_a body_a binders_b body_b =
       | _ -> None
     in
     match pair [] [] binders_a binders_b with
-    | None -> Conflict "forall binder kinds differ"
+    | None -> Conflict "forall binder kinds or protocol lacks differ"
     | Some (mapping_a, mapping_b) ->
         unify_t ~gadt_level equations
           (Types.subst mapping_a body_a)

@@ -43,6 +43,19 @@ and rhs =
   | Row_dict_super of atom * int
   | Row_dict_field of Symbol.t * atom
   | Row_dict_rest of Symbol.t * atom
+  | Typerep_con of int * string
+  | Typerep_app of atom * atom
+  | Typerep_row_type of (Symbol.t * atom) array
+  | Typerep_row_proto of atom array
+  | Typerep_row_type_extend of Symbol.t * atom * atom
+  | Typerep_row_proto_extend of atom * atom
+  | Typerep_same of atom * atom
+  | Proto_dict_empty
+  | Proto_dict_extend of atom * atom * atom
+  | Proto_dict_find of atom * atom
+  | Proto_dict_remove of atom * atom
+  | Typerep_row_proto_remove of atom * atom
+    (* Protocol witness, then the protocol row it is removed from. *)
   | Poly of Symbol.t * atom
   | Inject of Symbol.t * atom
   | Project of D.projection * atom
@@ -259,10 +272,90 @@ let lower (input : D.modul) : modul =
         lower_unary span dict (fun atom -> Row_dict_field (label, atom)) kont
     | D.Row_dict_rest (label, dict) ->
         lower_unary span dict (fun atom -> Row_dict_rest (label, atom)) kont
+    | D.Typerep_con (stamp, name) -> lower_immediate span (Typerep_con (stamp, name)) kont
+    | D.Typerep_app (function_, argument) ->
+        lower_atoms [ function_; argument ] (fun atoms ->
+            match atoms with
+            | [ function_; argument ] ->
+                lower_immediate span (Typerep_app (function_, argument)) kont
+            | _ -> invalid_arg "Anf.lower: type application arity"
+        )
+    | D.Typerep_row_type fields ->
+        lower_atoms (List.map snd fields) (fun atoms ->
+            let fields =
+              Array.of_list (List.map2 (fun (label, _) atom -> (label, atom)) fields atoms)
+            in
+            lower_immediate span (Typerep_row_type fields) kont
+        )
+    | D.Typerep_row_proto elements ->
+        lower_atoms elements (fun atoms ->
+            lower_immediate span (Typerep_row_proto (Array.of_list atoms)) kont
+        )
+    | D.Typerep_row_type_extend (label, field, tail) ->
+        lower_atoms [ field; tail ] (fun atoms ->
+            match atoms with
+            | [ field; tail ] ->
+                lower_immediate span (Typerep_row_type_extend (label, field, tail)) kont
+            | _ -> invalid_arg "Anf.lower: row extension arity"
+        )
+    | D.Typerep_row_proto_extend (proto, tail) ->
+        lower_atoms [ proto; tail ] (fun atoms ->
+            match atoms with
+            | [ proto; tail ] ->
+                lower_immediate span (Typerep_row_proto_extend (proto, tail)) kont
+            | _ -> invalid_arg "Anf.lower: protocol row extension arity"
+        )
+    | D.Typerep_same (left, right) ->
+        lower_atoms [ left; right ] (fun atoms ->
+            match atoms with
+            | [ left; right ] -> lower_immediate span (Typerep_same (left, right)) kont
+            | _ -> invalid_arg "Anf.lower: type representation comparison arity"
+        )
+    | D.Proto_dict_empty -> lower_immediate span Proto_dict_empty kont
+    | D.Proto_dict_extend (proto, entry, tail) ->
+        lower_atoms [ proto; entry; tail ] (fun atoms ->
+            match atoms with
+            | [ proto; entry; tail ] ->
+                lower_immediate span (Proto_dict_extend (proto, entry, tail)) kont
+            | _ -> invalid_arg "Anf.lower: protocol dictionary extension arity"
+        )
+    | D.Proto_dict_find (proto, dict) ->
+        lower_atoms [ proto; dict ] (fun atoms ->
+            match atoms with
+            | [ proto; dict ] -> lower_immediate span (Proto_dict_find (proto, dict)) kont
+            | _ -> invalid_arg "Anf.lower: protocol dictionary lookup arity"
+        )
+    | D.Proto_dict_remove (proto, dict) ->
+        lower_atoms [ proto; dict ] (fun atoms ->
+            match atoms with
+            | [ proto; dict ] ->
+                lower_immediate span (Proto_dict_remove (proto, dict)) kont
+            | _ -> invalid_arg "Anf.lower: protocol dictionary removal arity"
+        )
     | D.Poly (label, payload) ->
         lower_unary span payload (fun atom -> Poly (label, atom)) kont
     | D.Inject (label, payload) ->
         lower_unary span payload (fun atom -> Inject (label, atom)) kont
+    | D.Project (D.Typerep_row_proto_remove protocol, scrutinee) ->
+        (* The protocol witness is a subexpression of the projection: evaluate it
+           left-to-right before the row, then reduce both to explicit atoms. *)
+        lower_expr protocol
+          {
+            k =
+              (fun protocol_atom ->
+                lower_expr scrutinee
+                  {
+                    k =
+                      (fun row_atom ->
+                        lower_immediate span
+                          (Typerep_row_proto_remove (protocol_atom, row_atom))
+                          kont
+                      );
+                    tail = false;
+                  }
+              );
+            tail = false;
+          }
     | D.Project (projection, scrutinee) ->
         lower_unary span scrutinee (fun atom -> Project (projection, atom)) kont
     | D.Neg operand -> lower_unary span operand (fun atom -> Neg atom) kont

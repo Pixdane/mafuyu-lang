@@ -44,6 +44,13 @@ type env = {
   traits : Trait_check.trait_info list;
   instances : Trait_check.instance_info list;
   lookup_newtype : int -> (Types.binder list * Types.t) option;
+  lookup_nominal : int -> Kind.nominal option;
+      (** Visible nominal declarations, used by the static [Persist] proof. *)
+  current_module : string;
+  builtins : string -> Types.tcon_info option;
+      (** Exact builtin constraint heads ([TypeRep], [Persist], [Impls], ...) from the
+          checked [Kind.env]. Stamp comparison keeps user declarations from being confused
+          with the reserved predicates. *)
 }
 
 type given = Types.constraint_ * Evidence.t
@@ -144,6 +151,9 @@ let rec refine_type equations t =
         (List.map (refine_constraint equations) constraints, refine_type equations body)
   | TRow_extend (label, field, rest) ->
       TRow_extend (label, refine_type equations field, refine_type equations rest)
+  | TTraits_empty -> TTraits_empty
+  | TTraits_extend (protocol, rest) ->
+      TTraits_extend (refine_type equations protocol, refine_type equations rest)
 
 and refine_constraint equations constraint_ =
   match constraint_ with
@@ -254,6 +264,37 @@ let pred_parts t =
 let trait_by_stamp state stamp = Trait_check.find_trait_by_stamp state.env.traits stamp
 let is_core_name name info = Types.is_core name info
 
+let is_builtin_info state name info =
+  match state.env.builtins name with
+  | Some builtin -> builtin.stamp = info.stamp
+  | None -> is_core_name name info
+
+let builtin_head state name =
+  match state.env.builtins name with
+  | Some info -> Some info
+  | None ->
+      List.find_map
+        (fun (trait : Trait_check.trait_info) ->
+          if String.equal trait.name name then Some trait.head else None
+        )
+        state.env.traits
+
+let builtin_predicate state name arguments =
+  match builtin_head state name with
+  | Some info -> Some (Types.application (Types.TCon info) arguments)
+  | None -> None
+
+let type_rep_goal state argument = builtin_predicate state "TypeRep" [ argument ]
+let impls_goal state value row = builtin_predicate state "Impls" [ value; row ]
+
+let is_protocol_row row =
+  match Types.repr row with
+  | TTraits_empty | TTraits_extend _ -> true
+  | TVar variable -> Types.equal_kind variable.kind KTraits
+  | TBound binder -> Types.equal_kind binder.binder_kind KTraits
+  | TSkolem (binder, _) -> Types.equal_kind binder.binder_kind KTraits
+  | _ -> Types.equal_kind (Types.kind_of row) KTraits
+
 let target_predicate (w : wanted) =
   match w.constraint_ with
   | CPred predicate -> Some (refine_type !(w.equations) predicate)
@@ -276,6 +317,15 @@ let types_equal_list left right =
 let list_subset ~equal left right =
   List.for_all (fun item -> List.exists (equal item) right) left
 
+let remove_first ~equal item items =
+  let rec go acc = function
+    | [] -> None
+    | current :: rest ->
+        if equal item current then Some (List.rev_append acc rest)
+        else go (current :: acc) rest
+  in
+  go [] items
+
 let lacks_symbols members =
   List.filter_map
     (fun member_ ->
@@ -297,8 +347,6 @@ let filter_map2 f left right =
     | _ -> List.rev acc
   in
   go [] left right
-
-let has_unbound t = Types.free_vars t <> []
 
 let rec bound_ids_of_type acc t =
   match Types.repr t with
@@ -336,6 +384,9 @@ let rec bound_ids_of_type acc t =
       in
       bound_ids_of_type acc body
   | TRow_extend (_, field, rest) -> bound_ids_of_type (bound_ids_of_type acc field) rest
+  | TTraits_empty -> acc
+  | TTraits_extend (protocol, rest) ->
+      bound_ids_of_type (bound_ids_of_type acc protocol) rest
 
 let bound_ids t = bound_ids_of_type IntSet.empty t
 
@@ -438,6 +489,14 @@ let match_types_general ~binder_ids ~meta_ids ~pattern ~target =
             && type_ scope body other_body
         | _ -> false
       )
+    | TTraits_empty -> (
+        match target with TTraits_empty -> true | _ -> false
+      )
+    | TTraits_extend (protocol, rest) ->
+        let elements, target_tail = Types.trait_spine target in
+        Option.fold ~none:false
+          ~some:(fun remaining -> type_ scope rest (Types.trait_row remaining target_tail))
+          (remove_first ~equal:Types.equal protocol elements)
     | TRow_empty -> (
         match target with TRow_empty -> true | _ -> false
       )
@@ -514,6 +573,8 @@ let refresh_internal_metas ~level ~internal_from types =
     | TQual (constraints, body) ->
         TQual (List.map (Types.map_constraint_types go) constraints, go body)
     | TRow_extend (label, field, rest) -> TRow_extend (label, go field, go rest)
+    | TTraits_empty -> TTraits_empty
+    | TTraits_extend (protocol, rest) -> TTraits_extend (go protocol, go rest)
   in
   List.map go types
 
@@ -535,6 +596,10 @@ let internal_meta_ids ~internal_from types =
     | TQual (_, body) -> go body
     | TRow_extend (_, field, rest) ->
         go field;
+        go rest
+    | TTraits_empty -> ()
+    | TTraits_extend (protocol, rest) ->
+        go protocol;
         go rest
   in
   List.iter go types;
@@ -621,6 +686,55 @@ let canonical_types ~internal_from types =
           constraints;
         Buffer.add_string buffer ").";
         ty body
+    | TTraits_empty -> Buffer.add_string buffer "traits{}"
+    | TTraits_extend _ ->
+        let structural_key t =
+          let rec key t =
+            match Types.repr t with
+            | TCon info -> "#" ^ string_of_int info.stamp
+            | TApp (head, argument) -> "(" ^ key head ^ " " ^ key argument ^ ")"
+            | TArrow (domain, codomain) -> "(" ^ key domain ^ "->" ^ key codomain ^ ")"
+            | TTuple elements -> "[" ^ String.concat ";" (List.map key elements) ^ "]"
+            | TRow_empty -> "{}"
+            | TRow_extend (label, field, rest) ->
+                "{"
+                ^ string_of_int (Symbol.id label)
+                ^ ":" ^ key field ^ "|" ^ key rest ^ "}"
+            | TTraits_empty -> "traits{}"
+            | TTraits_extend (protocol, rest) ->
+                "traits{" ^ key protocol ^ "|" ^ key rest ^ "}"
+            | TVar variable -> "?" ^ string_of_int variable.id
+            | TBound binder -> "$" ^ string_of_int binder.binder_id
+            | TSkolem (binder, level) ->
+                "!" ^ string_of_int binder.binder_id ^ "@" ^ string_of_int level
+            | TForall (binders, body) ->
+                "forall("
+                ^ String.concat ","
+                    (List.map (fun binder -> string_of_int binder.binder_id) binders)
+                ^ ")." ^ key body
+            | TQual (constraints, body) ->
+                "qual("
+                ^ String.concat ";" (List.map Trait_check.show_constraint constraints)
+                ^ ")." ^ key body
+          in
+          key t
+        in
+        let elements, rest = Types.trait_spine t in
+        let elements =
+          List.sort
+            (fun left right -> String.compare (structural_key left) (structural_key right))
+            elements
+        in
+        Buffer.add_string buffer "traits{";
+        List.iter
+          (fun element ->
+            Buffer.add_string buffer (structural_key element);
+            Buffer.add_char buffer ','
+          )
+          elements;
+        Buffer.add_string buffer "|";
+        ty rest;
+        Buffer.add_char buffer '}'
     | TRow_empty -> Buffer.add_string buffer "{}"
     | TRow_extend _ ->
         let fields, rest = row_fields t in
@@ -719,48 +833,120 @@ let same_atom left right =
   | CRowFields (left_predicate, left_row), CRowFields (right_predicate, right_row) ->
       Types.equal left_predicate right_predicate && Types.equal left_row right_row
   | CLacks (left_row, left_members), CLacks (right_row, right_members) ->
-      Types.equal left_row right_row && types_equal_list left_members right_members
+      Types.equal left_row right_row
+      && list_subset ~equal:Types.equal left_members right_members
+      && list_subset ~equal:Types.equal right_members left_members
   | _ -> false
+
+let type_rep_predicate info value = CPred (Types.application (TCon info) [ value ])
+let impls_predicate info value row = CPred (Types.application (TCon info) [ value; row ])
+
+let add_atom atoms constraint_ evidence =
+  atoms := { atom_constraint = constraint_; atom_evidence = evidence } :: !atoms
+
+let rec project_application count evidence =
+  if count <= 0 then evidence
+  else project_application (count - 1) (Evidence.Ev_typerep_app_fun evidence)
+
+(** A given [TypeRep τ] is split symmetrically down to its atomic witnesses. Every
+    projection is expressed with the runtime evidence constructors, so a downstream branch
+    can obtain the child representation without rebuilding it. *)
+let rec add_type_rep_parts atoms info value evidence =
+  add_atom atoms (type_rep_predicate info value) evidence;
+  match Types.repr value with
+  | TApp (head, argument) ->
+      add_type_rep_parts atoms info head (Evidence.Ev_typerep_app_fun evidence);
+      add_type_rep_parts atoms info argument (Evidence.Ev_typerep_app_arg evidence)
+  | TArrow (domain, codomain) ->
+      let function_evidence = Evidence.Ev_typerep_app_fun evidence in
+      add_type_rep_parts atoms info domain (Evidence.Ev_typerep_app_arg function_evidence);
+      add_type_rep_parts atoms info codomain (Evidence.Ev_typerep_app_arg evidence)
+  | TTuple elements ->
+      let arity = List.length elements in
+      List.iteri
+        (fun index element ->
+          let projected =
+            Evidence.Ev_typerep_app_arg (project_application (arity - index - 1) evidence)
+          in
+          add_type_rep_parts atoms info element projected
+        )
+        elements
+  | TRow_extend (label, field, rest) ->
+      add_type_rep_parts atoms info field
+        (Evidence.Ev_typerep_row_type_field (evidence, label));
+      add_type_rep_parts atoms info rest
+        (Evidence.Ev_typerep_row_type_rest (evidence, label))
+  | TTraits_extend (protocol, rest) ->
+      if Reflection.is_ground protocol then begin
+        let witness = Evidence.reflect_ground protocol in
+        add_type_rep_parts atoms info protocol witness;
+        add_type_rep_parts atoms info rest
+          (Evidence.Ev_typerep_row_proto_remove (evidence, witness))
+      end
+  | TCon _ | TRow_empty | TTraits_empty -> ()
+  | TVar _ | TBound _ | TSkolem _ | TForall _ | TQual _ -> ()
+
+(** A given [Impls τ row] keeps its whole dictionary and additionally exposes every ground
+    member and every suffix tail. Member dictionaries are projected with the canonical
+    protocol witness; tails are projected with [Ev_proto_remove]. *)
+let add_impls_parts atoms info value row whole =
+  let rec expose row evidence =
+    match Types.repr row with
+    | TTraits_extend (protocol, remaining) ->
+        let witness = Evidence.reflect_ground protocol in
+        add_atom atoms
+          (CPred (Types.application protocol [ value ]))
+          (Evidence.Ev_proto_find (witness, whole));
+        let remaining_evidence = Evidence.Ev_proto_remove (witness, evidence) in
+        add_atom atoms (impls_predicate info value remaining) remaining_evidence;
+        expose remaining remaining_evidence
+    | _ -> ()
+  in
+  expose row whole
 
 (* ------------------------------------------------------------------ *)
 (* Given normalisation                                                 *)
 (* ------------------------------------------------------------------ *)
 
 let rec add_given_atoms atoms constraint_ evidence =
-  match constraint_ with
-  | CPred predicate -> (
-      match Types.spine predicate with
-      | TCon info, [ head; row ] when is_core_name "RowFields" info ->
-          add_row_atoms atoms (CRowFields (head, row)) evidence
-      | _ ->
-          atoms :=
-            { atom_constraint = CPred predicate; atom_evidence = evidence } :: !atoms
-    )
-  | CRowFields (predicate, row) ->
-      add_row_atoms atoms (CRowFields (predicate, row)) evidence
-  | CLacks _ ->
-      atoms := { atom_constraint = constraint_; atom_evidence = evidence } :: !atoms
-  | CForall _ -> ()
+  (* Only zero-slot constraints may contribute erased evidence. *)
+  if
+    (match evidence with Evidence.Ev_zero -> true | _ -> false)
+    && not (Evidence.is_zero_slot_constraint constraint_)
+  then ()
+  else
+    match constraint_ with
+    | CPred predicate -> (
+        match Types.spine predicate with
+        | TCon info, [ head; row ] when is_core_name "RowFields" info ->
+            add_row_atoms atoms (CRowFields (head, row)) evidence
+        | TCon info, [ value ] when is_core_name "TypeRep" info ->
+            add_type_rep_parts atoms info value evidence
+        | TCon info, [ value; row ] when is_core_name "Impls" info ->
+            add_atom atoms (CPred predicate) evidence;
+            add_impls_parts atoms info value row evidence
+        | _ -> add_atom atoms (CPred predicate) evidence
+      )
+    | CRowFields (predicate, row) ->
+        add_row_atoms atoms (CRowFields (predicate, row)) evidence
+    | CLacks _ -> add_atom atoms constraint_ evidence
+    | CForall _ -> ()
 
 and add_row_atoms atoms constraint_ evidence =
   match constraint_ with
   | CRowFields (predicate, row) -> (
       match Types.repr row with
       | TRow_extend (label, field, rest) ->
-          atoms :=
-            {
-              atom_constraint = CPred (Types.application predicate [ field ]);
-              atom_evidence = Evidence.Ev_row_field (evidence, label);
-            }
-            :: !atoms;
+          add_atom atoms
+            (CPred (Types.application predicate [ field ]))
+            (Evidence.Ev_row_field (evidence, label));
           add_row_atoms atoms
             (CRowFields (predicate, rest))
             (Evidence.Ev_row_rest (evidence, label))
       | TRow_empty -> ()
-      | _ ->
-          atoms := { atom_constraint = constraint_; atom_evidence = evidence } :: !atoms
+      | _ -> add_atom atoms constraint_ evidence
     )
-  | _ -> atoms := { atom_constraint = constraint_; atom_evidence = evidence } :: !atoms
+  | _ -> add_atom atoms constraint_ evidence
 
 let super_close state atoms =
   let order = ref [] in
@@ -1196,11 +1382,80 @@ let apply_row_decomposition state working (w : wanted) predicate row =
       true
   | _ -> false
 
+let add_composite state working (w : wanted) children combine =
+  w.reduction_started <- true;
+  working := !working @ children;
+  state.composites <-
+    state.composites @ [ { parent = w; children; combine; closed = false } ]
+
+let protocol_member member members = List.exists (Types.equal member) members
+
+let add_protocol_lacks existing required =
+  List.fold_left
+    (fun accumulated member ->
+      if protocol_member member accumulated then accumulated else accumulated @ [ member ]
+    )
+    existing required
+
+let apply_given_protocol_lacks (w : wanted) =
+  let changed = ref false in
+  List.iter
+    (fun (constraint_, _) ->
+      match refine_constraint !(w.equations) constraint_ with
+      | CLacks (row, members) when is_protocol_row row -> (
+          let _, tail = Types.trait_spine row in
+          match Types.repr tail with
+          | TVar variable when variable.level >= w.gadt_level ->
+              let merged = add_protocol_lacks variable.proto_lacks members in
+              if List.length merged > List.length variable.proto_lacks then begin
+                Types.set_proto_lacks variable merged;
+                changed := true
+              end
+          | _ -> ()
+        )
+      | _ -> ()
+    )
+    w.givens;
+  !changed
+
+let apply_protocol_lacks (w : wanted) row members =
+  let elements, tail = Types.trait_spine row in
+  if List.exists (fun element -> protocol_member element members) elements then
+    error w.span "protocol row lacks constraint is violated by member '%s'"
+      (Types.show (List.find (fun element -> protocol_member element members) elements));
+  match Types.repr tail with
+  | TTraits_empty ->
+      finish w Evidence.Ev_zero;
+      true
+  | TVar variable ->
+      if List.for_all (fun member -> protocol_member member variable.proto_lacks) members
+      then begin
+        finish w Evidence.Ev_zero;
+        true
+      end
+      else if variable.level >= w.gadt_level then begin
+        Types.set_proto_lacks variable (add_protocol_lacks variable.proto_lacks members);
+        finish w Evidence.Ev_zero;
+        true
+      end
+      else false
+  | TBound binder | TSkolem (binder, _) ->
+      if List.for_all (fun member -> protocol_member member binder.proto_lacks) members
+      then begin
+        finish w Evidence.Ev_zero;
+        true
+      end
+      else
+        error w.span "rigid protocol row lacks {%s} but its declared lacks set does not"
+          (String.concat ", " (List.map Types.show members))
+  | _ -> false
+
 let apply_lacks state working (w : wanted) row members =
   if members = [] then begin
     finish w Evidence.Ev_zero;
     true
   end
+  else if is_protocol_row row then apply_protocol_lacks w row members
   else
     match Types.repr row with
     | TRow_empty ->
@@ -1211,24 +1466,10 @@ let apply_lacks state working (w : wanted) row members =
           error w.span "row lacks constraint is violated by field '%s'" (Symbol.text label)
         else begin
           let rest_child = make_child state w (CLacks (rest, members)) in
-          w.reduction_started <- true;
-          working := !working @ [ rest_child ];
-          state.composites <-
-            state.composites
-            @ [
-                {
-                  parent = w;
-                  children = [ rest_child ];
-                  combine = (fun _ -> Evidence.Ev_zero);
-                  closed = false;
-                };
-              ];
+          add_composite state working w [ rest_child ] (fun _ -> Evidence.Ev_zero);
           true
         end
     | TVar variable ->
-        (* Phase 2b deliberately does not refine protocol row variables with lacks:
-         Gaster–Jones row protocols are outside this phase.  An already-recorded
-         restriction or exact local given evidence is the only safe proof. *)
         let required = lacks_symbols members in
         if List.for_all (fun symbol -> List.mem symbol variable.lacks) required then begin
           finish w Evidence.Ev_zero;
@@ -1237,14 +1478,175 @@ let apply_lacks state working (w : wanted) row members =
         else false
     | _ -> false
 
+let require_goal span = function
+  | Some predicate -> CPred predicate
+  | None -> error span "internal error: a builtin constraint head is missing from env"
+
+let apply_type_rep state working (w : wanted) argument =
+  if not (Reflection.in_domain argument) then
+    error w.span
+      "TypeRep cannot be formed for '%s': the type is outside the TypeRep domain"
+      (Types.show argument)
+  else
+    let goal value = require_goal w.span (type_rep_goal state value) in
+    match Types.repr argument with
+    | TCon info ->
+        finish w (Evidence.Ev_typerep_con (Reflection.identity info));
+        true
+    | TApp (head, argument) ->
+        let head_child = make_child state w (goal head) in
+        let argument_child = make_child state w (goal argument) in
+        add_composite state working w [ head_child; argument_child ] (function
+          | [ head_evidence; argument_evidence ] ->
+              Evidence.Ev_typerep_app (head_evidence, argument_evidence)
+          | _ -> Evidence.Ev_zero
+          );
+        true
+    | TArrow (domain, codomain) ->
+        let domain_child = make_child state w (goal domain) in
+        let codomain_child = make_child state w (goal codomain) in
+        add_composite state working w [ domain_child; codomain_child ] (function
+          | [ domain_evidence; codomain_evidence ] ->
+              Evidence.Ev_typerep_app
+                ( Evidence.Ev_typerep_app
+                    (Evidence.Ev_typerep_con Reflection.arrow, domain_evidence),
+                  codomain_evidence
+                )
+          | _ -> Evidence.Ev_zero
+          );
+        true
+    | TTuple elements ->
+        let children =
+          List.map (fun element -> make_child state w (goal element)) elements
+        in
+        let constructor =
+          Evidence.Ev_typerep_con (Reflection.tuple (List.length elements))
+        in
+        add_composite state working w children (fun evidences ->
+            List.fold_left
+              (fun applied evidence -> Evidence.Ev_typerep_app (applied, evidence))
+              constructor evidences
+        );
+        true
+    | TRow_empty ->
+        finish w Evidence.Ev_typerep_row_type_empty;
+        true
+    | TRow_extend (label, field, rest) ->
+        let field_child = make_child state w (goal field) in
+        let rest_child = make_child state w (goal rest) in
+        add_composite state working w [ field_child; rest_child ] (function
+          | [ field_evidence; rest_evidence ] ->
+              Evidence.Ev_typerep_row_type (label, field_evidence, rest_evidence)
+          | _ -> Evidence.Ev_zero
+          );
+        true
+    | TTraits_empty ->
+        finish w Evidence.Ev_typerep_row_proto_empty;
+        true
+    | TTraits_extend (protocol, rest) ->
+        let protocol_child = make_child state w (goal protocol) in
+        let rest_child = make_child state w (goal rest) in
+        add_composite state working w [ protocol_child; rest_child ] (function
+          | [ protocol_evidence; rest_evidence ] ->
+              Evidence.Ev_typerep_row_proto (protocol_evidence, rest_evidence)
+          | _ -> Evidence.Ev_zero
+          );
+        true
+    | TVar _ | TBound _ | TSkolem _ -> false
+    | TForall _ | TQual _ ->
+        error w.span "TypeRep cannot be formed for the quantified type '%s'"
+          (Types.show argument)
+
+let apply_impls state working (w : wanted) value row =
+  match Types.repr row with
+  | TTraits_empty ->
+      finish w Evidence.Ev_proto_empty;
+      true
+  | TTraits_extend (protocol, rest) ->
+      if not (Reflection.is_ground protocol) then
+        error w.span "Impls requires a closed ground protocol element, but found '%s'"
+          (Types.show protocol);
+      let member_goal = CPred (Types.application protocol [ value ]) in
+      let rest_goal = require_goal w.span (impls_goal state value rest) in
+      let member_child = make_child state w member_goal in
+      let rest_child = make_child state w rest_goal in
+      let witness = Evidence.reflect_ground protocol in
+      add_composite state working w [ member_child; rest_child ] (function
+        | [ member_evidence; rest_evidence ] ->
+            Evidence.Ev_proto_extend (witness, member_evidence, rest_evidence)
+        | _ -> Evidence.Ev_proto_empty
+        );
+      true
+  | TVar _ | TBound _ | TSkolem _ -> false
+  | TCon _ | TApp _ | TArrow _ | TTuple _ | TForall _ | TQual _ | TRow_empty
+  | TRow_extend _ ->
+      error w.span "Impls expects a protocol row but found '%s'" (Types.show row)
+
+let apply_persist state (w : wanted) argument =
+  let argument = refine_type !(w.equations) argument in
+  let exact_given =
+    List.exists
+      (fun (constraint_, _) ->
+        match refine_constraint !(w.equations) constraint_ with
+        | CPred predicate -> (
+            match Types.spine predicate with
+            | TCon info, [ given ] ->
+                is_builtin_info state "Persist" info && Types.equal given argument
+            | _ -> false
+          )
+        | _ -> false
+      )
+      w.givens
+  in
+  if exact_given then begin
+    finish w Evidence.Ev_zero;
+    true
+  end
+  else
+    let givens =
+      List.map
+        (fun (constraint_, _) -> refine_constraint !(w.equations) constraint_)
+        w.givens
+    in
+    match
+      Persist.prove ~current_module:state.env.current_module
+        ~lookup_nominal:state.env.lookup_nominal ~givens argument
+    with
+    | Persist.Proved ->
+        finish w Evidence.Ev_zero;
+        true
+    | Persist.Blocked -> false
+    | Persist.Refuted message ->
+        error w.span "Persist proof failed for '%s': %s" (Types.show argument) message
+
 let normalize_pending state working =
   let changed = ref false in
   List.iter
     (fun (w : wanted) ->
+      if apply_given_protocol_lacks w then changed := true;
       if !(w.ev_slot) = None && not w.reduction_started then
         match refined_goal w with
         | CPred predicate -> (
             match Types.spine predicate with
+            | TCon info, [ argument ] when is_builtin_info state "TypeRep" info ->
+                if apply_type_rep state working w argument then changed := true
+            | TCon info, [ argument ] when is_builtin_info state "Persist" info ->
+                if apply_persist state w argument then changed := true
+            | TCon info, [ value; row ] when is_builtin_info state "Impls" info ->
+                (* A whole [Impls τ row] given must be preferred to the structural
+                   decomposition: repacking under the same target row shares the original
+                   dictionary array instead of rebuilding it member by member. *)
+                let goal = refined_goal w in
+                let exact_given =
+                  List.exists
+                    (fun (given, evidence) ->
+                      (match evidence with Evidence.Ev_zero -> false | _ -> true)
+                      && same_atom (refine_constraint !(w.equations) given) goal
+                    )
+                    w.givens
+                in
+                if (not exact_given) && apply_impls state working w value row then
+                  changed := true
             | TCon info, [ predicate_head; row ] when is_core_name "RowFields" info ->
                 if apply_row_decomposition state working w predicate_head row then
                   changed := true
@@ -1777,20 +2179,9 @@ let rec solve_inner state ~final wants =
           | _ ->
               error w.span "Coercible expects exactly two type arguments but got %d"
                 (List.length arguments)
-        else if is_core_name "Persist" info || is_core_name "Persistable" info then
-          if List.for_all (fun argument -> not (has_unbound argument)) arguments then
-            error w.span
-              "Persist is a declaration marker in Phase 2b; '%s' has no local given \
-               dictionary and deriving full Persistable is deferred"
-              (Trait_check.show_constraint (CPred predicate))
-          else false
-        else if is_core_name "TypeRep" info || is_core_name "Impls" info then
-          if List.for_all (fun argument -> not (has_unbound argument)) arguments then
-            error w.span
-              "%s requires exact local given evidence in Phase 2b; global type \
-               representation derivation is Phase 3"
-              info.name
-          else false
+        else if is_builtin_info state "Persist" info then false
+        else if is_builtin_info state "TypeRep" info || is_builtin_info state "Impls" info
+        then false
         else if is_core_name "RowFields" info then false
         else
           match trait_by_stamp state info.stamp with

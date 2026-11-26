@@ -15,7 +15,10 @@ and expr_node =
   | E_con of Core_ast.qname
   | E_literal of Core_ast.literal
   | E_variant of Core_ast.name
-  | E_type of Core_ast.typ * typ
+  | E_type of Core_ast.typ * typ * Evidence.slot
+      (** [type tau] evaluates to the runtime [VTypeRep] for [tau]. The slot is the
+          [TypeRep tau] proof (always a runtime slot); lowering reads it after the solver
+          has resolved it. The resolved [typ] is kept for static subject tracking. *)
   | E_annot of expr * Core_ast.typ
   | E_tuple of expr list
   | E_record of (Core_ast.name * expr) list
@@ -61,6 +64,13 @@ and pattern_node =
   | P_variant of Core_ast.name * pattern option
   | P_variant_peel of Core_ast.name * pattern
   | P_type of Core_ast.typ
+      (** A [type] pattern outside a reflection match (rejected by inference). *)
+  | P_reflect of reflect
+      (** A branch of [match type ...]: a first-order reflected type shape. Each
+          existential binder of the branch receives a local [TypeRep] dictionary whose
+          evidence id is listed in [reflect_evidence]. *)
+  | P_any of any_pattern
+      (** The unique complete [Any] unpacking pattern [Any (type t, payload)]. *)
   | P_annot of pattern * Core_ast.typ
   | P_tuple of pattern list
   | P_record of (Core_ast.name * pattern) list
@@ -68,6 +78,26 @@ and pattern_node =
   | P_evidence of int list * pattern
       (** Sealed GADT dictionary payload: [P_evidence (ids, P_con ...)] extracts one
           dictionary per id from the leading payload slots, in declaration order. *)
+
+and reflect = {
+  reflect_typ : typ;
+      (** Resolved reflected type shape. Any [TSkolem] it contains was introduced by the
+          branch's own quantifiers; outer type variables are rejected upstream. *)
+  reflect_kind : Types.kind;  (** Kind of the reflected type. *)
+  reflect_subject : Types.kind option;
+      (** Kind of the known static subject when the scrutinee is a direct [type tau];
+          [None] means an arbitrary [TypeId] value, which always needs a fallback. *)
+  reflect_evidence : (int * typ) list;
+      (** [(evidence id, binder type)] in deterministic pre-order; lowering projects the
+          corresponding [VTypeRep] subterm for each id. *)
+}
+
+and any_pattern = {
+  any_rep : int;  (** Evidence id of the injected [TypeRep t] proof (from [VAny.rep]). *)
+  any_dicts : int;
+      (** Evidence id of [Impls t row], bound to the original protocol dictionary. *)
+  any_payload : pattern;  (** Payload pattern; its type is the existential skolem [t]. *)
+}
 
 type pattern_rhs = Synonym of pattern | View of bool * expr
 
@@ -88,7 +118,8 @@ let pattern_type (p : pattern) = p.typ
 let rec iter_evidence_slots f (expression : expr) =
   let visit = iter_evidence_slots f in
   match expression.node with
-  | E_var _ | E_con _ | E_literal _ | E_variant _ | E_type _ | E_row_empty -> ()
+  | E_var _ | E_con _ | E_literal _ | E_variant _ | E_row_empty -> ()
+  | E_type (_, _, slot) -> f slot
   | E_annot (inner, _) -> visit inner
   | E_tuple elements -> List.iter visit elements
   | E_record fields -> List.iter (fun (_, value) -> visit value) fields
@@ -126,7 +157,7 @@ let rec iter_evidence_slots f (expression : expr) =
 let rec pattern_bindings (pattern : pattern) : (Core_ast.name * typ) list =
   let of_option = function None -> [] | Some p -> pattern_bindings p in
   match pattern.node with
-  | P_wild | P_literal _ | P_type _ -> []
+  | P_wild | P_literal _ | P_type _ | P_reflect _ -> []
   | P_var name -> [ (name, pattern.typ) ]
   | P_con (_, patterns) | P_tuple patterns -> List.concat_map pattern_bindings patterns
   | P_variant (_, payload) -> of_option payload
@@ -134,5 +165,6 @@ let rec pattern_bindings (pattern : pattern) : (Core_ast.name * typ) list =
   | P_annot (inner, _) -> pattern_bindings inner
   | P_record fields -> List.concat_map (fun (_, p) -> pattern_bindings p) fields
   | P_evidence (_, inner) -> pattern_bindings inner
+  | P_any any -> pattern_bindings any.any_payload
   | P_row_record (fields, tail) ->
       List.concat_map (fun (_, p) -> pattern_bindings p) fields @ of_option tail

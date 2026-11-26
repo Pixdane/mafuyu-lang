@@ -527,6 +527,7 @@ let syntax_samples : (string * string) list =
     (* types, expressions and precedence *)
     ("type-id-expr", "let ty = type Int");
     ("type-id-app-expr", "let tyq = type (List Int)");
+    ("type-id-kinded-empty-row", "let reflected = type ({} : Row)");
     ("type-id-pattern", "let pat = match n with | type Zero -> 1 | _ -> 0");
     ("expr-unit", "let u = ()");
     ("expr-tuple", "let t = (1, \"a\", true)");
