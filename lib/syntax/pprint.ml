@@ -38,7 +38,10 @@ let is_operator_name n =
   String.length n > 0
   && match n.[0] with 'a' .. 'z' | 'A' .. 'Z' | '_' -> false | _ -> true
 
-let val_name n = if is_operator_name n then txt ("(" ^ n ^ ")") else txt n
+let val_name = function
+  | "*" -> txt "( * )" (* Keep the parenthesis and star from opening a comment. *)
+  | n when is_operator_name n -> txt ("(" ^ n ^ ")")
+  | n -> txt n
 
 (* ------------------------------------------------------------------ *)
 (* Surface printing                                                    *)
@@ -521,24 +524,16 @@ and s_decl tk (d : S.decl) =
         (txt (s_vis vis ^ "kind " ^ n ^ " =")
         ^^
         match ctors with
-        | [] -> empty
+        | [] -> txt " {}"
         | _ -> txt " | " ^^ PPrint.separate (txt " | ") (List.map ctor ctors)
         )
-  | S.D_type (vis, defs) ->
-      grp
-        (txt (s_vis vis ^ "type ")
-        ^^ PPrint.separate (txt " and ") (List.map (s_type_def tk) defs)
-        )
+  | S.D_type (vis, def) -> grp (txt (s_vis vis ^ "type ") ^^ s_type_def tk def)
   | S.D_alias (vis, n, params, t) ->
       grp
         (txt (s_vis vis ^ "alias " ^ n)
         ^^ s_ty_params tk params ^^ txt " = " ^^ s_typ tk t
         )
-  | S.D_newtype (vis, defs) ->
-      grp
-        (txt (s_vis vis ^ "newtype ")
-        ^^ PPrint.separate (txt " and ") (List.map (s_newtype_def tk) defs)
-        )
+  | S.D_newtype (vis, def) -> grp (txt (s_vis vis ^ "newtype ") ^^ s_newtype_def tk def)
   | S.D_trait (vis, cs, n, params, fundeps, members) ->
       let deps =
         match fundeps with
@@ -570,7 +565,7 @@ and s_decl tk (d : S.decl) =
         )
   | S.D_val (vis, n, t) ->
       grp (txt (s_vis vis ^ "val ") ^^ val_name n ^^ txt " : " ^^ s_typ tk t)
-  | S.D_let (vis, group) -> grp (txt (s_vis vis ^ "let ") ^^ s_let_bindings tk group)
+  | S.D_let (vis, binding) -> grp (txt (s_vis vis ^ "let ") ^^ s_binding tk binding)
   | S.D_open (vis, n, params, t, e) ->
       let params_doc =
         match params with
@@ -608,7 +603,7 @@ and s_vis = function
 
 and s_use_item (item : S.use_item) =
   match item with
-  | S.Use_value n -> if is_operator_name n then txt ("(" ^ n ^ ")") else txt n
+  | S.Use_value n -> val_name n
   | S.Use_type (n, open_) -> txt n ^^ if open_ then txt "(..)" else empty
 
 and s_type_def tk (td : S.type_def) =
@@ -706,10 +701,7 @@ let pp_surface ?(unicode = false) program =
 
 let cname = Symbol.text
 let cqname (q : C.qname) = String.concat "." (List.map Symbol.text q)
-
-let c_val_name n =
-  let s = cname n in
-  if is_operator_name s then txt ("(" ^ s ^ ")") else txt s
+let c_val_name n = val_name (cname n)
 
 let c_literal (l : C.literal) =
   match l with
@@ -984,9 +976,7 @@ let c_vis = function
 
 let c_use_item (item : C.use_item) =
   match item with
-  | C.Use_value n ->
-      let s = cname n in
-      if is_operator_name s then txt ("(" ^ s ^ ")") else txt s
+  | C.Use_value n -> c_val_name n
   | C.Use_type (n, open_) -> txt (cname n) ^^ if open_ then txt "(..)" else empty
 
 let c_deriving names =
@@ -1103,24 +1093,16 @@ let c_decl (d : C.decl) =
         (txt (c_vis vis ^ "kind " ^ cname n ^ " =")
         ^^
         match ctors with
-        | [] -> empty
+        | [] -> txt " {}"
         | _ -> txt " | " ^^ PPrint.separate (txt " | ") (List.map ctor ctors)
         )
-  | C.D_type (vis, defs) ->
-      grp
-        (txt (c_vis vis ^ "type ")
-        ^^ PPrint.separate (txt " and ") (List.map c_type_def defs)
-        )
+  | C.D_type (vis, def) -> grp (txt (c_vis vis ^ "type ") ^^ c_type_def def)
   | C.D_alias (vis, n, params, t) ->
       grp
         (txt (c_vis vis ^ "alias " ^ cname n)
         ^^ c_ty_params params ^^ txt " = " ^^ c_typ t
         )
-  | C.D_newtype (vis, defs) ->
-      grp
-        (txt (c_vis vis ^ "newtype ")
-        ^^ PPrint.separate (txt " and ") (List.map c_newtype_def defs)
-        )
+  | C.D_newtype (vis, def) -> grp (txt (c_vis vis ^ "newtype ") ^^ c_newtype_def def)
   | C.D_trait (vis, cs, n, params, fundeps, members) ->
       let deps =
         match fundeps with
@@ -1170,7 +1152,12 @@ let c_decl (d : C.decl) =
         )
   | C.D_val (vis, n, t) ->
       grp (txt (c_vis vis ^ "val ") ^^ c_val_name n ^^ txt " : " ^^ c_typ t)
-  | C.D_let (vis, group) -> grp (txt (c_vis vis ^ "let ") ^^ c_let_bindings group)
+  | C.D_let (vis, binding) ->
+      grp
+        (txt (c_vis vis ^ "let ")
+        ^^ c_val_name binding.bind_name ^^ txt " = "
+        ^^ c_expr CE_top binding.bind_value
+        )
   | C.D_open (vis, n, t, e) ->
       grp
         (txt (c_vis vis ^ "open " ^ cname n)

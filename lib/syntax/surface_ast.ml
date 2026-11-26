@@ -156,9 +156,9 @@ type decl = decl_node located
 and decl_node =
   | D_use of name * use_item list
   | D_kind of visibility * name * (name * kind list) list
-  | D_type of visibility * type_def list
+  | D_type of visibility * type_def
   | D_alias of visibility * name * ty_param list * typ
-  | D_newtype of visibility * newtype_def list
+  | D_newtype of visibility * newtype_def
   | D_trait of
       visibility
       * constraint_ list
@@ -168,7 +168,7 @@ and decl_node =
       * (name * typ * expr option) list
   | D_impl of visibility * constraint_ list * name * typ list * (name * expr) list
   | D_val of visibility * name * typ
-  | D_let of visibility * let_group
+  | D_let of visibility * binding
   | D_open of visibility * name * param list * typ * expr
   | D_extend of qname * arm list
   | D_override of qname * arm list

@@ -23,6 +23,9 @@ pub builtin type Any     (nominal r : Traits) : Type
 pub builtin opaque type Set (+a : Type)            : Type deriving (Persist)
 pub builtin opaque type Map (k : Type) (+v : Type) : Type deriving (Persist)
 
+pub type Option +a = None | Some a
+pub type List +a = Nil | Cons a (List a)
+
 (* 3. Built-in closed traits. *)
 pub builtin trait TypeRep   (nominal a : k)
 pub builtin trait Coercible (nominal a : k) (nominal b : k)
@@ -33,3 +36,18 @@ pub builtin trait RowFields (nominal p : Type -> Constraint) (nominal r : Row)
 (* 4. Built-in primitive values. *)
 pub builtin val coerce : forall a b. Coercible a b => a -> b = "%coerce"
 pub builtin val pack   : forall a (r : Traits). (TypeRep a, Persist a, Impls a r) => a -> Any r = "%pack"
+
+pub builtin val (+)  : Int -> Int -> Int  = "%int_add"
+pub builtin val (-)  : Int -> Int -> Int  = "%int_sub"
+pub builtin val ( * ) : Int -> Int -> Int = "%int_mul"
+pub builtin val (/)  : Int -> Int -> Int  = "%int_div"
+pub builtin val (==) : Int -> Int -> Bool = "%int_eq"
+pub builtin val (!=) : Int -> Int -> Bool = "%int_ne"
+pub builtin val (<)  : Int -> Int -> Bool = "%int_lt"
+pub builtin val (<=) : Int -> Int -> Bool = "%int_le"
+pub builtin val (>)  : Int -> Int -> Bool = "%int_gt"
+pub builtin val (>=) : Int -> Int -> Bool = "%int_ge"
+
+pub builtin val ref_new : forall a. a -> Ref a         = "%ref_new"
+pub builtin val ref_get : forall a. Ref a -> a         = "%ref_get"
+pub builtin val ref_set : forall a. Ref a -> a -> Unit = "%ref_set"

@@ -96,6 +96,18 @@ let reject span message =
   raise (Diagnostic.Parse_error (Diagnostic.make Diagnostic.Parse span message))
 ;;
 
+(* Local [let] groups keep their [rec]/[and] form; top-level [let] is a single
+   non-recursive binding.  The grammar must keep sharing [let_group] with local
+   [let ... in] (a separate production would be a reduce/reduce conflict), so
+   the top-level restriction is enforced here and surfaces as a parse error. *)
+let single_top_binding span (group : let_group) : decl =
+  match group with
+  | { recursive = false; bindings = [ binding ] } -> at span (D_let (Private, binding))
+  | { recursive = true; _ } -> reject span "top-level let declarations do not support rec"
+  | { recursive = false; bindings = _ } ->
+    reject span "top-level let declarations do not support and"
+;;
+
 let group_typ g =
   match g.pg_items with
   | [] -> at g.pg_span T_unit
@@ -231,6 +243,10 @@ use_item:
 kind_decl:
   | KIND UIDENT EQUAL kind_ctors
     { at (sp $startpos $endpos) (D_kind (Private, $2, List.rev $4)) }
+  | KIND UIDENT EQUAL LBRACE RBRACE
+    (* Empty kinds parse so that Kind reports them as a kinding error rather
+       than the parser accepting an unrepresentable declaration. *)
+    { at (sp $startpos $endpos) (D_kind (Private, $2, [])) }
 ;
 
 kind_ctors:
@@ -313,13 +329,8 @@ rev_ty_params:
 /* ------------------------------------------------------------------ */
 
 type_decl:
-  | TYPE_DECL type_defs
-    { at (sp $startpos $endpos) (D_type (Private, List.rev $2)) }
-;
-
-type_defs:
-  | type_def { [ $1 ] }
-  | type_defs AND type_def { $3 :: $1 }
+  | TYPE_DECL type_def
+    { at (sp $startpos $endpos) (D_type (Private, $2)) }
 ;
 
 type_def:
@@ -397,13 +408,8 @@ alias_decl:
 ;
 
 newtype_decl:
-  | NEWTYPE newtype_defs
-    { at (sp $startpos $endpos) (D_newtype (Private, List.rev $2)) }
-;
-
-newtype_defs:
-  | newtype_def { [ $1 ] }
-  | newtype_defs AND newtype_def { $3 :: $1 }
+  | NEWTYPE newtype_def
+    { at (sp $startpos $endpos) (D_newtype (Private, $2)) }
 ;
 
 newtype_def:
@@ -543,9 +549,11 @@ val_decl:
 ;
 
 let_decl:
-  | LET let_group { at (sp $startpos $endpos) (D_let (Private, $2)) }
+  | LET let_group { single_top_binding (sp $startpos $endpos) $2 }
 ;
 
+(* Local expression bindings keep the recursive [and] group; the top-level
+   declaration rule above rejects [rec]/[and] for its own single binding. *)
 let_group:
   | let_binding { { recursive = false; bindings = [ $1 ] } }
   | REC let_binding and_bindings_opt
@@ -1213,9 +1221,14 @@ nonident_base:
   | rev_tuple_exprs { List.rev $1 }
 ;
 
+tuple_item:
+  | expr { $1 }
+  | expr COLON type_expr { at (sp $startpos $endpos) (E_annot ($1, $3)) }
+;
+
 rev_tuple_exprs:
-  | expr COMMA expr { [ $3; $1 ] }
-  | rev_tuple_exprs COMMA expr { $3 :: $1 }
+  | tuple_item COMMA tuple_item { [ $3; $1 ] }
+  | rev_tuple_exprs COMMA tuple_item { $3 :: $1 }
 ;
 
 %inline expr_list:

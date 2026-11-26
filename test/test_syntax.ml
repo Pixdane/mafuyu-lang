@@ -1,9 +1,11 @@
-(* Phase 0 front-end acceptance suite.
+(* Phase 0 front-end acceptance suite, kept in sync with the Phase 1a
+   single-declaration cutover.
 
    Covers the required syntax surface from IMPLEMENTATION_SPEC.md and
-   SYNTAX_DRAFT.md: every declaration form, both printer modes, the six
-   desugaring rules, builtin permission gating, stdlib bootstrap, lexical and
-   syntactic diagnostic spans, plus deterministic QCheck properties over
+   SYNTAX_DRAFT.md: every declaration form (top-level [type]/[newtype]/[let]
+   are single, local [let rec ... and ... in] remains), both printer modes, the
+   six desugaring rules, builtin permission gating, stdlib bootstrap, lexical
+   and syntactic diagnostic spans, plus deterministic QCheck properties over
    generated type and expression trees. Structural comparisons use
    [Surface_ast.equal_program] / [Core_ast.equal_program], which ignore spans
    by construction. *)
@@ -28,6 +30,9 @@ let phase_text = function
   | Diagnostic.Lex -> "lex"
   | Diagnostic.Parse -> "parse"
   | Diagnostic.Desugar -> "desugar"
+  | Diagnostic.Module -> "module"
+  | Diagnostic.Kind -> "kind"
+  | Diagnostic.Type -> "type"
 
 let check_phase expected diagnostic =
   Alcotest.check Alcotest.string "diagnostic phase" (phase_text expected)
@@ -102,7 +107,7 @@ let test_deriving_commas () =
   List.iter
     (fun suffix ->
       match parse_ok (prefix ^ "Show, Eq" ^ suffix ^ ")") with
-      | [ { S.node = S.D_type (_, [ def ]); _ } ] ->
+      | [ { S.node = S.D_type (_, def); _ } ] ->
           Alcotest.check
             (Alcotest.list Alcotest.string)
             "deriving source order" [ "Show"; "Eq" ] def.S.type_deriving
@@ -168,13 +173,9 @@ let core_type_def (core : C.program) name : C.visibility * C.type_def =
     List.find_map
       (fun decl ->
         match decl.C.node with
-        | C.D_type (visibility, defs) ->
-            Option.map
-              (fun def -> (visibility, def))
-              (List.find_opt
-                 (fun def -> String.equal (Symbol.text def.C.type_name) name)
-                 defs
-              )
+        | C.D_type (visibility, def) when String.equal (Symbol.text def.C.type_name) name
+          ->
+            Some (visibility, def)
         | _ -> None
       )
       core
@@ -188,10 +189,8 @@ let core_binding (core : C.program) name : C.binding =
     List.find_map
       (fun decl ->
         match decl.C.node with
-        | C.D_let (_, group) ->
-            List.find_opt
-              (fun binding -> String.equal (Symbol.text binding.C.bind_name) name)
-              group.C.bindings
+        | C.D_let (_, binding) when String.equal (Symbol.text binding.C.bind_name) name ->
+            Some binding
         | _ -> None
       )
       core
@@ -203,6 +202,144 @@ let core_decl_node (core : C.program) predicate =
   match List.find_opt (fun decl -> predicate decl.C.node) core with
   | Some decl -> decl.C.node
   | None -> Alcotest.fail "expected declaration not found"
+
+let test_single_top_declarations () =
+  let source =
+    "pub type A = X\n\
+     type B = { y : B }\n\
+     pub newtype N = N Int\n\
+     pub let value (x : Int) : Int = x"
+  in
+  check_roundtrip source;
+  ( match parse_ok source with
+  | [ first; second; third; fourth ] -> (
+      ( match first.S.node with
+      | S.D_type (S.Public, def) ->
+          Alcotest.check Alcotest.string "first top-level type" "A" def.S.type_name
+      | _ -> Alcotest.fail "expected a single public type declaration"
+      );
+      ( match second.S.node with
+      | S.D_type (S.Private, def) ->
+          Alcotest.check Alcotest.string "second top-level type" "B" def.S.type_name
+      | _ -> Alcotest.fail "expected a single private type declaration"
+      );
+      ( match third.S.node with
+      | S.D_newtype (S.Public, def) ->
+          Alcotest.check Alcotest.string "top-level newtype" "N" def.S.newtype_name;
+          Alcotest.check Alcotest.string "top-level newtype constructor" "N"
+            def.S.newtype_ctor
+      | _ -> Alcotest.fail "expected a single public newtype declaration"
+      );
+      match fourth.S.node with
+      | S.D_let (S.Public, binding) ->
+          Alcotest.check Alcotest.string "top-level let" "value" binding.S.bind_name;
+          Alcotest.check Alcotest.int "top-level let parameters" 1
+            (List.length binding.S.bind_params)
+      | _ -> Alcotest.fail "expected a single public let declaration"
+    )
+  | _ -> Alcotest.fail "expected four declarations"
+  );
+  let core = desugar_ok (parse_ok source) in
+  let count predicate =
+    List.length (List.filter (fun decl -> predicate decl.C.node) core)
+  in
+  Alcotest.check Alcotest.int "one core declaration per type" 2
+    (count (function C.D_type _ -> true | _ -> false));
+  Alcotest.check Alcotest.int "one core declaration per newtype" 1
+    (count (function C.D_newtype _ -> true | _ -> false));
+  Alcotest.check Alcotest.int "one core declaration per let" 1
+    (count (function C.D_let _ -> true | _ -> false));
+  let _, type_a = core_type_def core "A" in
+  Alcotest.check Alcotest.string "core type A" "A" (Symbol.text type_a.C.type_name);
+  let visibility, _ = core_type_def core "B" in
+  Alcotest.check Alcotest.bool "core type B stays private" true (visibility = C.Private);
+  ignore (core_binding core "value");
+  match core_decl_node core (function C.D_newtype _ -> true | _ -> false) with
+  | C.D_newtype (C.Public, def) ->
+      Alcotest.check Alcotest.string "core newtype" "N" (Symbol.text def.C.newtype_name)
+  | _ -> Alcotest.fail "expected a single core newtype declaration"
+
+(* Top-level [rec]/[and] are rejected; local [let rec ... and ... in] keeps
+   working through the expression grammar. *)
+let test_top_level_rec_and_rejected () =
+  List.iter
+    (fun source ->
+      let diagnostic = parse_error source in
+      check_phase Diagnostic.Parse diagnostic;
+      Alcotest.check Alcotest.bool
+        ("rejection carries a message for " ^ String.escaped source)
+        true
+        (String.length diagnostic.Diagnostic.message > 0)
+    )
+    [
+      "type A = X and B = Y";
+      "pub type A = X and B = Y";
+      "newtype A = A Int and B = B A";
+      "pub newtype A = A Int and B = B A";
+      "type A = X\nand B = Y";
+      "let rec f x = f x";
+      "let rec x = 1";
+      "pub let rec f x = f x";
+      "let f x = x\nand g y = y";
+      "let rec f (x : Int) : Int = x and g (y : Int) : Int = f y";
+      (* Zero-constructor kinds use the explicit [{}] spelling only. *)
+      "kind Empty =";
+    ]
+
+let test_local_let_groups () =
+  let shadow = "let shadow = let x = 1 in let x = 2 in x" in
+  check_roundtrip shadow;
+  let core = desugar_ok (parse_ok shadow) in
+  ( match (core_binding core "shadow").C.bind_value.C.node with
+  | C.E_let (group, body) -> (
+      Alcotest.check Alcotest.bool "outer local let is non-recursive" false
+        group.C.recursive;
+      Alcotest.check Alcotest.int "outer local let has one binding" 1
+        (List.length group.C.bindings);
+      match body.C.node with
+      | C.E_let (inner, _) ->
+          Alcotest.check Alcotest.bool "inner local let shadows" false inner.C.recursive
+      | _ -> Alcotest.fail "expected a nested local let"
+    )
+  | _ -> Alcotest.fail "expected a local let expression"
+  );
+  let recursive =
+    "let local = let rec f (x : Int) : Int = x and g (y : Int) : Int = f y in f 1"
+  in
+  check_roundtrip recursive;
+  let core = desugar_ok (parse_ok recursive) in
+  match (core_binding core "local").C.bind_value.C.node with
+  | C.E_let (group, _) ->
+      Alcotest.check Alcotest.bool "local group is recursive" true group.C.recursive;
+      Alcotest.check
+        (Alcotest.list Alcotest.string)
+        "local group keeps and-bindings" [ "f"; "g" ]
+        (List.map (fun binding -> Symbol.text binding.C.bind_name) group.C.bindings)
+  | _ -> Alcotest.fail "expected a recursive local let"
+
+(* Empty kinds parse into zero constructors so the Kind phase, not the
+   parser, rejects them. *)
+let test_empty_kind () =
+  let check source visibility =
+    match parse_ok source with
+    | [ { S.node = S.D_kind (vis, name, ctors); _ } ] ->
+        Alcotest.check Alcotest.bool "kind visibility" true (vis = visibility);
+        Alcotest.check Alcotest.string "kind name" "Empty" name;
+        Alcotest.check Alcotest.int "zero constructors" 0 (List.length ctors)
+    | _ -> Alcotest.failf "expected one kind declaration for %S" source
+  in
+  check "kind Empty = {}" S.Private;
+  check "pub kind Empty = {}" S.Public;
+  check_roundtrip "kind Empty = {}";
+  match
+    core_decl_node
+      (desugar_ok (parse_ok "kind Empty = {}"))
+      (function C.D_kind _ -> true | _ -> false)
+  with
+  | C.D_kind (_, name, ctors) ->
+      Alcotest.check Alcotest.string "core kind name" "Empty" (Symbol.text name);
+      Alcotest.check Alcotest.int "core zero constructors" 0 (List.length ctors)
+  | _ -> Alcotest.fail "expected a core kind declaration"
 
 let core_val_type (core : C.program) name : C.typ =
   match
@@ -273,6 +410,8 @@ let syntax_samples : (string * string) list =
     ("kind-public", "pub kind Shape = Circle | Square Type | Wrap (Type -> Type)");
     ("kind-leading-bar", "pub kind Flag = | On | Off");
     ("kind-private", "kind Color = Red | Blue");
+    ("kind-empty", "kind Empty = {}");
+    ("kind-empty-public", "pub kind Nothing = {}");
     (* nominal records and parameters *)
     ("record-public", "pub type User = { name : String, age : Int }");
     ("record-empty", "type EmptyRecord = { }");
@@ -284,11 +423,14 @@ let syntax_samples : (string * string) list =
       "type Mixed (nominal b : Type) (+a) = { first : a, second : b }"
     );
     ("record-kind-annotation", "type Kinded (a : Type) = { item : a }");
-    ("record-mutual", "type Group = { x : Int } and Other = { y : Group }");
+    ("record-mutual-split", "type Group = { x : Int }\ntype Other = { y : Group }");
     (* ADTs and GADTs *)
     ("adt-basic", "type Maybe a = Nothing | Just a");
     ("adt-deriving", "type Color = | Red | Green | Rgb Int Int Int deriving (Show, Eq, )");
     ("adt-recursive", "type Tree a = Leaf | Node (Tree a) (Tree a)");
+    ( "adt-mutual-split",
+      "type EvenTree = EvenTree OddTree\ntype OddTree = OddTree EvenTree"
+    );
     ( "gadt-expr",
       "type Expr a = | IntLit : Int -> Expr Int | Add : Expr Int -> Expr Int -> Expr Int"
     );
@@ -303,7 +445,7 @@ let syntax_samples : (string * string) list =
     ("alias-qualified", "alias Qualified = Mod.TypeA");
     ("newtype-basic", "pub newtype UserId = UserId Int deriving (Show)");
     ("newtype-parameterised", "newtype Wrap a = Wrap (List a)");
-    ("newtype-mutual", "newtype A = A Int and B = B A");
+    ("newtype-mutual-split", "newtype A = A B\nnewtype B = B A");
     (* traits, fundeps and impls *)
     ("trait-basic", "pub trait Eq a = { eq : a -> a -> Bool }");
     ( "trait-superclass-default",
@@ -333,11 +475,10 @@ let syntax_samples : (string * string) list =
     ("type-token-boundary", "let k = send type T\ntype T = A | B");
     ("let-simple", "let x = 1");
     ("let-annotated", "let id (x : Int) : Int = x");
-    ( "let-rec-and",
-      "let rec fact (n : Int) : Int = if n == 0 then 1 else n * fact (n - 1) and even (n \
-       : Int) : Bool = n == 0"
-    );
     ("let-curried", "let add x y = x + y");
+    ( "let-mutual-split",
+      "let even (n : Int) : Bool = odd n\nlet odd (n : Int) : Bool = even n"
+    );
     ("let-unit-param", "pub let run () : Int = 1");
     ("let-fully-annotated", "let annotated (x : Int) (y : String) : Int = x");
     (* open / extend / override *)
@@ -1399,16 +1540,10 @@ let gen_expr_program : S.program QCheck.Gen.t =
           (S.D_let
              ( S.Private,
                {
-                 S.recursive = false;
-                 bindings =
-                   [
-                     {
-                       S.bind_name = "prop";
-                       S.bind_params = [];
-                       S.bind_result = None;
-                       S.bind_body = expr;
-                     };
-                   ];
+                 S.bind_name = "prop";
+                 S.bind_params = [];
+                 S.bind_result = None;
+                 S.bind_body = expr;
                }
              )
           );
@@ -1461,6 +1596,10 @@ let parse_cases =
   @ [
       case "deriving-commas" test_deriving_commas;
       case "impl-trailing-comma" test_impl_trailing_comma;
+      case "single-top-declarations" test_single_top_declarations;
+      case "top-level-rec-and-rejected" test_top_level_rec_and_rejected;
+      case "local-let-groups" test_local_let_groups;
+      case "empty-kind" test_empty_kind;
     ]
 
 let unicode_cases =

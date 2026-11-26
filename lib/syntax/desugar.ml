@@ -550,9 +550,9 @@ let conv_decl ~is_stdlib (decl : decl) : (C.decl, Diagnostic.t) result =
           constructors
       in
       Ok (at (C.D_kind (conv_visibility visibility, intern name, constructors)))
-  | D_type (visibility, defs) ->
-      let* defs = map_result (conv_type_def ~opaque:(visibility = Public_opaque)) defs in
-      Ok (at (C.D_type (conv_visibility visibility, defs)))
+  | D_type (visibility, def) ->
+      let* def = conv_type_def ~opaque:(visibility = Public_opaque) def in
+      Ok (at (C.D_type (conv_visibility visibility, def)))
   | D_alias (visibility, name, params, body) ->
       let* body = conv_typ body in
       Ok
@@ -565,11 +565,9 @@ let conv_decl ~is_stdlib (decl : decl) : (C.decl, Diagnostic.t) result =
               )
            )
         )
-  | D_newtype (visibility, defs) ->
-      let* defs =
-        map_result (conv_newtype_def ~opaque:(visibility = Public_opaque)) defs
-      in
-      Ok (at (C.D_newtype (conv_visibility visibility, defs)))
+  | D_newtype (visibility, def) ->
+      let* def = conv_newtype_def ~opaque:(visibility = Public_opaque) def in
+      Ok (at (C.D_newtype (conv_visibility visibility, def)))
   | D_trait (visibility, supers, name, params, fundeps, members) ->
       let opaque = visibility = Public_opaque in
       let* supers = map_result conv_constraint supers in
@@ -621,9 +619,9 @@ let conv_decl ~is_stdlib (decl : decl) : (C.decl, Diagnostic.t) result =
   | D_val (visibility, name, t) ->
       let* t = conv_typ t in
       Ok (at (C.D_val (conv_visibility visibility, intern name, t)))
-  | D_let (visibility, group) ->
-      let* group = conv_let_group group in
-      Ok (at (C.D_let (conv_visibility visibility, group)))
+  | D_let (visibility, binding) ->
+      let* binding = conv_binding binding in
+      Ok (at (C.D_let (conv_visibility visibility, binding)))
   | D_open (visibility, name, params, result, body) ->
       let span = body.span in
       let* result = conv_typ result in
