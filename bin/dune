@@ -1,4 +1,5 @@
 (executable
  (name main)
- (public_name mafuyu-lang)
- (libraries mafuyu_lang))
+ (public_name mafuyu)
+ (package mafuyu-lang)
+ (libraries mafuyu_lang cmdliner linenoise unix))

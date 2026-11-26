@@ -1,3 +1,21 @@
+(include_subdirs unqualified)
+
 (library
  (name mafuyu_lang)
- (public_name mafuyu-lang))
+ (public_name mafuyu-lang)
+ (libraries containers sedlex pprint grace grace.ansi_renderer)
+ (private_modules Token_stream Stdlib_source)
+ (preprocess
+  (pps sedlex.ppx ppx_deriving.show ppx_deriving.eq)))
+
+(rule
+ (target stdlib_source.ml)
+ (deps
+  (:source ../stdlib/core.mf))
+ (action
+  (with-stdout-to
+   %{target}
+   (progn
+    (echo "let source = {mafuyu_stdlib|")
+    (cat %{source})
+    (echo "|mafuyu_stdlib}\n")))))

@@ -44,6 +44,14 @@
               menhir
               sedlex
               alcotest
+              containers
+              ppx_deriving
+              qcheck
+              qcheck-alcotest
+              pprint
+              cmdliner
+              grace
+              linenoise
             ];
           };
         }

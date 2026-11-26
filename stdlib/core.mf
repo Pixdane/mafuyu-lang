@@ -1,0 +1,35 @@
+(* 1. Built-in primitive Kind universe. *)
+pub builtin kind Type
+pub builtin kind Constraint
+pub builtin kind Row
+pub builtin kind Traits
+
+(* 2. Built-in type constructors. *)
+pub builtin type (->)   (-a : Type) (+b : Type) : Type
+pub builtin type Unit   : Type deriving (Persist)
+pub builtin type Bool   : Type deriving (Persist)
+pub builtin type Int    : Type deriving (Persist)
+pub builtin type Float  : Type deriving (Persist)
+pub builtin type String : Type deriving (Persist)
+pub builtin type TypeId : Type deriving (Persist)
+
+pub builtin type Ref    (a : Type) : Type
+pub builtin type Array  (a : Type) : Type
+
+pub builtin type Rec     (+r : Row)           : Type
+pub builtin type Variant (+r : Row)           : Type
+pub builtin type Any     (nominal r : Traits) : Type
+
+pub builtin opaque type Set (+a : Type)            : Type deriving (Persist)
+pub builtin opaque type Map (k : Type) (+v : Type) : Type deriving (Persist)
+
+(* 3. Built-in closed traits. *)
+pub builtin trait TypeRep   (nominal a : k)
+pub builtin trait Coercible (nominal a : k) (nominal b : k)
+pub builtin trait Persist   (nominal a : Type)
+pub builtin trait Impls     (nominal a : Type) (nominal r : Traits)
+pub builtin trait RowFields (nominal p : Type -> Constraint) (nominal r : Row)
+
+(* 4. Built-in primitive values. *)
+pub builtin val coerce : forall a b. Coercible a b => a -> b = "%coerce"
+pub builtin val pack   : forall a (r : Traits). (TypeRep a, Persist a, Impls a r) => a -> Any r = "%pack"

@@ -1,3 +1,4 @@
 (test
- (name test_mafuyu_lang)
- (libraries mafuyu_lang alcotest))
+ (name test_syntax)
+ (libraries mafuyu_lang alcotest qcheck qcheck-alcotest)
+ (deps ../stdlib/core.mf))
