@@ -42,6 +42,22 @@ type test =
   | Typerep_is_row_type of Symbol.t list
 (* Exact canonical field-label sequence of a closed [Row RType]. *)
 
+(** First-order type pattern used by open-dispatch node selection. Variables are canonical
+    de Bruijn indices assigned by first occurrence in the node tuple. *)
+type type_pattern =
+  | TP_var of int
+  | TP_con of int * string
+  | TP_app of type_pattern * type_pattern
+  | TP_row_type of (string * type_pattern) list
+  | TP_row_proto of type_pattern list
+
+type dispatch_entry = {
+  node : type_pattern list;
+  handler : global;
+  override : bool;
+      (* At most one override per node; it replaces the base/extension handler. *)
+}
+
 type projection =
   | Tuple_item of int
   | Field of Symbol.t * int (* zero-based shadow depth *)
@@ -129,14 +145,19 @@ and node =
   | Memo_scope of local * expr
   | Memo_apply of local * int * global * expr
     (* memo slot, match-local view slot, view binding, argument *)
+  | Dispatch of int * expr list * expr list * expr list
+    (* dispatch id, dispatched type representations, original evidence arguments, value
+       arguments. Stage one selects the unique minimal node; stage two runs its handler. *)
   | Fail of string
 
 type top =
   | Builtin of global * string * Span.t
   | Bindings of bool * (global * expr) list
   | Dictionaries of (global * expr) list
+  | Dispatch_table of int * dispatch_entry list
 (* Two-step module initialization. Every slot is allocated before any body runs;
-       the bodies are then evaluated and published strictly in declaration order. *)
+       the bodies are then evaluated and published strictly in declaration order.
+       Dispatch tables from every module are aggregated before any body runs. *)
 
 type modul = { name : string; declarations : top list }
 

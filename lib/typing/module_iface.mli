@@ -2,6 +2,24 @@ type t
 (** A checked module's in-memory interface. Private names and opaque representations are
     absent from public lookup. *)
 
+type open_decl = {
+  open_decl_name : string;
+  open_decl_span : Span.t;
+  open_decl_visibility : Core_ast.visibility;
+  open_decl_scheme : Types.t;
+  open_decl_layout : Infer.open_layout;
+  open_decl_nodes : Open_dispatch.type_pat list list;
+}
+
+type open_patch_kind = Extend | Override
+
+type open_patch = {
+  patch_owner : string;
+  patch_name : string;
+  patch_kind : open_patch_kind;
+  patch_nodes : Open_dispatch.type_pat list list;
+}
+
 val create :
   kinds:(string * Core_ast.visibility * Types.kind) list ->
   types:Kind.declaration list ->
@@ -9,6 +27,8 @@ val create :
   patterns:(string * Infer.pattern_entry) list ->
   traits:Trait_check.trait_info list ->
   instances:Trait_check.instance_info list ->
+  open_fns:open_decl list ->
+  open_patches:open_patch list ->
   t
 
 val find_kind : t -> string -> Types.kind option
@@ -33,5 +53,8 @@ val persistence_nominals : t -> Kind.nominal list
 (** Stamped metadata for structural persistence only. No additional names are exported,
     and opaque payloads are absent even here. *)
 
+val open_fns : t -> open_decl list
+val open_patches : t -> open_patch list
+val find_open : t -> string -> open_decl option
 val traits : t -> Trait_check.trait_info list
 val instances : t -> Trait_check.instance_info list

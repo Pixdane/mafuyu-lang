@@ -15,6 +15,41 @@ type lowering = {
   mutable modules : D.modul list;
 }
 
+type open_node_state = {
+  open_node : Open_dispatch.type_pat list;
+  mutable open_node_override : bool;
+}
+
+type open_state = {
+  open_info : Module_iface.open_decl;
+  mutable open_nodes : open_node_state list;
+  mutable open_dispatch_id : int option;
+}
+
+type open_world = {
+  opens : (string * string, open_state) Hashtbl.t;
+  mutable next_dispatch_id : int;
+}
+
+let make_open_world () = { opens = Hashtbl.create 8; next_dispatch_id = 0 }
+
+let open_state_of (world : open_world) owner name =
+  Hashtbl.find_opt world.opens (owner, name)
+
+let open_node_exists (state : open_state) node =
+  List.exists
+    (fun (entry : open_node_state) -> Open_dispatch.equal_node entry.open_node node)
+    state.open_nodes
+
+let dispatch_id_of (world : open_world) (state : open_state) =
+  match state.open_dispatch_id with
+  | Some id -> id
+  | None ->
+      let id = world.next_dispatch_id in
+      world.next_dispatch_id <- id + 1;
+      state.open_dispatch_id <- Some id;
+      id
+
 type checked_method = { body : Typed_ast.expr; resolve : string list -> D.global option }
 type method_code = Explicit of checked_method | Default of D.global | Derived of int
 
@@ -672,9 +707,9 @@ let lower_dictionaries (context : Pattern.env) traits defaults dictionaries =
     )
   @ match dictionaries with [] -> [] | _ -> [ D.Dictionaries dictionaries ]
 
-let lower_program (lowering : lowering) ~name ~headers ~program ~imports ~env
-    ~value_target ~typed_patterns ~groups ~recursive ~typed_values ~traits ~defaults
-    ~dictionaries =
+let lower_program (lowering : lowering) ~world ~open_checks ~patch_checks ~name ~headers
+    ~program ~imports ~env ~value_target ~typed_patterns ~groups ~recursive ~typed_values
+    ~traits ~defaults ~dictionaries =
   register_nominals lowering name headers;
   let scope : Pattern.scope =
     {
@@ -741,9 +776,182 @@ let lower_program (lowering : lowering) ~name ~headers ~program ~imports ~env
         | Typed_ast.Synonym _ -> Pattern.lower_synonym context definition
       )
   in
+  let rec ir_pattern (pattern : Open_dispatch.type_pat) : D.type_pattern =
+    match pattern with
+    | Open_dispatch.TP_var index -> D.TP_var index
+    | Open_dispatch.TP_con (stamp, name) -> D.TP_con (stamp, name)
+    | Open_dispatch.TP_app (head, argument) ->
+        D.TP_app (ir_pattern head, ir_pattern argument)
+    | Open_dispatch.TP_row_type fields ->
+        D.TP_row_type (List.map (fun (label, field) -> (label, ir_pattern field)) fields)
+    | Open_dispatch.TP_row_proto elements -> D.TP_row_proto (List.map ir_pattern elements)
+  in
+  let ir_node node = List.map ir_pattern node in
+  let handler_serial = ref 0 in
+  let fresh_handler key =
+    let serial = !handler_serial in
+    incr handler_serial;
+    (name, Printf.sprintf "@open:%s:%d" key serial)
+  in
+  let build_handler (checked : Infer.open_checked) (group : Infer.open_group)
+      (span : Span.t) =
+    let value_names =
+      List.mapi (fun index _ -> Printf.sprintf "$open_arg%d" index) group.open_value_types
+    in
+    let body =
+      if group.open_value_types = [] then
+        match group.open_arms with
+        | [ arm ] -> arm.Typed_ast.arm_body
+        | _ -> type_fail span "a dispatch node without value arguments takes one clause"
+      else
+        let scrutinee =
+          Typed_ast.at span (Types.TTuple group.open_value_types)
+            (Typed_ast.E_tuple
+               (List.mapi
+                  (fun index typ ->
+                    Typed_ast.at span typ
+                      (Typed_ast.E_var [ Symbol.of_string (List.nth value_names index) ])
+                  )
+                  group.open_value_types
+               )
+            )
+        in
+        Typed_ast.at span group.open_result
+          (Typed_ast.E_match (scrutinee, group.open_arms))
+    in
+    let with_values =
+      List.fold_right
+        (fun (value_name, typ) body ->
+          Typed_ast.at span
+            (Types.TArrow (typ, body.Typed_ast.typ))
+            (Typed_ast.E_fun
+               ( Typed_ast.at span typ (Typed_ast.P_var (Symbol.of_string value_name)),
+                 body
+               )
+            )
+        )
+        (List.combine value_names group.open_value_types)
+        body
+    in
+    let evidence = group.open_rep_ids @ checked.Infer.open_premise_ids in
+    Pattern.lower context
+      (Typed_ast.at span with_values.Typed_ast.typ
+         (Typed_ast.E_evidence_fun (evidence, with_values))
+      )
+  in
+  let build_wrapper (checked : Infer.open_checked) dispatch_id (span : Span.t) =
+    let next_local = ref 0 in
+    let allocate () =
+      let local = !next_local in
+      incr next_local;
+      local
+    in
+    let premise_locals =
+      List.map (fun id -> (id, allocate ())) checked.Infer.open_premise_ids
+    in
+    let parameter_count = List.length checked.Infer.open_value_param_index in
+    let value_locals = List.init parameter_count (fun _ -> allocate ()) in
+    let local_of_premise id =
+      match List.assoc_opt id premise_locals with
+      | Some local -> local
+      | None ->
+          type_fail span
+            "internal error: dispatched TypeRep premise has no wrapper parameter"
+    in
+    let reps =
+      List.map
+        (fun id -> D.at span (D.Var (D.Local (local_of_premise id))))
+        checked.Infer.open_dispatch_rep_ids
+    in
+    let evidence =
+      List.map (fun (_, local) -> D.at span (D.Var (D.Local local))) premise_locals
+    in
+    let values =
+      List.map
+        (fun parameter_index ->
+          D.at span (D.Var (D.Local (List.nth value_locals parameter_index)))
+        )
+        checked.Infer.open_value_param_index
+    in
+    let body = D.at span (D.Dispatch (dispatch_id, reps, evidence, values)) in
+    let locals = List.map snd premise_locals @ value_locals in
+    List.fold_right (fun local body -> D.at span (D.Fun (local, body))) locals body
+  in
+  let mark_override (state : open_state) node =
+    List.iter
+      (fun (entry : open_node_state) ->
+        if Open_dispatch.equal_node entry.open_node node then
+          entry.open_node_override <- true
+      )
+      state.open_nodes
+  in
+  let base_declarations =
+    let bases =
+      Hashtbl.fold (fun key checked acc -> (key, checked) :: acc) open_checks []
+      |> List.sort (fun (left, _) (right, _) -> String.compare left right)
+    in
+    List.concat_map
+      (fun (key, (checked : Infer.open_checked)) ->
+        match open_state_of world name key with
+        | None -> []
+        | Some state ->
+            let span = state.open_info.open_decl_span in
+            let dispatch_id = dispatch_id_of world state in
+            let handlers =
+              List.map
+                (fun (group : Infer.open_group) ->
+                  let handler = fresh_handler key in
+                  (handler, build_handler checked group span)
+                )
+                checked.open_groups
+            in
+            let entries =
+              List.map2
+                (fun (group : Infer.open_group) (handler, _) ->
+                  { D.node = ir_node group.open_node; handler; override = false }
+                )
+                checked.open_groups handlers
+            in
+            let wrapper = build_wrapper checked dispatch_id span in
+            [
+              D.Bindings (false, ((name, key), wrapper) :: handlers);
+              D.Dispatch_table (dispatch_id, entries);
+            ]
+      )
+      bases
+  in
+  let patch_declarations =
+    List.concat_map
+      (fun ((checked : Infer.open_checked), owner, target, kind, span) ->
+        match open_state_of world owner target with
+        | None -> []
+        | Some state ->
+            let dispatch_id = dispatch_id_of world state in
+            let override = kind = Module_iface.Override in
+            let handlers =
+              List.map
+                (fun (group : Infer.open_group) ->
+                  let handler = fresh_handler (owner ^ "." ^ target) in
+                  if override then mark_override state group.open_node;
+                  (handler, build_handler checked group span)
+                )
+                checked.open_groups
+            in
+            let entries =
+              List.map2
+                (fun (group : Infer.open_group) (handler, _) ->
+                  { D.node = ir_node group.open_node; handler; override }
+                )
+                checked.open_groups handlers
+            in
+            [ D.Bindings (false, handlers); D.Dispatch_table (dispatch_id, entries) ]
+      )
+      patch_checks
+  in
   let declarations =
     builtins
     @ lower_dictionaries context traits defaults dictionaries
+    @ base_declarations @ patch_declarations
     @ List.map
         (fun group ->
           D.Bindings
@@ -801,7 +1009,7 @@ let persistence_lookup ~module_name ~is_stdlib ~interfaces
     program;
   lookup_nominal
 
-let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
+let check_program ~lowering ~world ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
     ~prior_instances program =
   let imports = imports ~interfaces program in
   let import_kind = lookup_import imports imports.kinds Module_iface.find_kind in
@@ -1028,8 +1236,7 @@ let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
             unique definitions decl.span "definition" key decl;
             Some key
         | C.D_trait _ | C.D_impl _ -> None
-        | C.D_open _ | C.D_extend _ | C.D_override _ ->
-            type_fail decl.span "open dispatch checking is not part of Phase 1a"
+        | C.D_open _ | C.D_extend _ | C.D_override _ -> None
         | _ -> None
       )
       program
@@ -1077,6 +1284,210 @@ let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
   in
   let groups = Scc.groups adjacent definitions_order in
   List.iter check_group groups;
+  let open_checks = Hashtbl.create 4 in
+  let patch_checks = ref [] in
+  let open_decls = ref [] in
+  let open_patches = ref [] in
+  let resolve_open_path path =
+    match path with
+    | [ symbol ] -> (
+        let key = text symbol in
+        match open_state_of world name key with
+        | Some state -> Some (name, key, state)
+        | None -> (
+            match Names.find_opt key imports.values with
+            | Some owner -> (
+                match open_state_of world owner key with
+                | Some state -> Some (owner, key, state)
+                | None -> None
+              )
+            | None -> None
+          )
+      )
+    | [ owner; name ] ->
+        let owner = text owner and name = text name in
+        Option.map (fun state -> (owner, name, state)) (open_state_of world owner name)
+    | _ -> None
+  in
+  List.iter
+    (fun (decl : C.decl) ->
+      match decl.node with
+      | C.D_open (visibility, symbol, _, value) ->
+          let key = text symbol in
+          if Hashtbl.mem definitions key then
+            module_fail decl.span "open function %s conflicts with a value definition" key;
+          let scheme =
+            match find signatures key with
+            | Some (_, _, scheme) -> scheme
+            | None ->
+                type_fail decl.span
+                  "open function %s requires a matching `val %s : ...` signature" key key
+          in
+          let checked = Infer.check_open env ~span:decl.span ~scheme ~value in
+          if open_state_of world name key <> None then
+            module_fail decl.span "duplicate open function %s" key;
+          let info : Module_iface.open_decl =
+            {
+              open_decl_name = key;
+              open_decl_span = decl.span;
+              open_decl_visibility = visibility;
+              open_decl_scheme = scheme;
+              open_decl_layout = checked.Infer.open_layout;
+              open_decl_nodes =
+                List.map
+                  (fun (group : Infer.open_group) -> group.open_node)
+                  checked.open_groups;
+            }
+          in
+          let state : open_state =
+            {
+              open_info = info;
+              open_nodes =
+                List.map
+                  (fun (group : Infer.open_group) ->
+                    { open_node = group.open_node; open_node_override = false }
+                  )
+                  checked.open_groups;
+              open_dispatch_id = None;
+            }
+          in
+          Hashtbl.add world.opens (name, key) state;
+          Hashtbl.add open_checks key checked;
+          open_decls := info :: !open_decls
+      | C.D_extend (qname, arms) -> (
+          let path = qname in
+          match resolve_open_path path with
+          | None ->
+              module_fail decl.span "unknown open function %s"
+                (String.concat "." (List.map text path))
+          | Some (owner, target, state) ->
+              let info = state.open_info in
+              let value_count = List.length info.open_decl_layout.value_positions in
+              let layout =
+                Infer.patch_layout ~dispatch_vars:info.open_decl_layout.dispatch_vars
+                  ~dispatch_positions:info.open_decl_layout.dispatch_positions
+                  ~value_count
+              in
+              let checked =
+                Infer.check_open_patch env ~span:decl.span ~scheme:info.open_decl_scheme
+                  ~layout ~arms
+              in
+              List.iter
+                (fun (group : Infer.open_group) ->
+                  let node = group.open_node in
+                  if open_node_exists state node then
+                    type_fail decl.span
+                      "dispatch node %s already exists for %s.%s; use `override` to \
+                       replace its clauses"
+                      (Open_dispatch.render_node node)
+                      owner target;
+                  ( if not is_root then
+                      let owned =
+                        String.equal owner name
+                        || List.exists
+                             (fun (_, con) -> String.equal con.Types.origin_module name)
+                             group.open_con_infos
+                      in
+                      if not owned then
+                        type_fail decl.span
+                          "library `extend` for %s.%s must be in the defining module or \
+                           own a nominal constructor of the node"
+                          owner target
+                  );
+                  if info.open_decl_visibility = C.Public then
+                    List.iter
+                      (fun (_, con) ->
+                        if con.Types.visibility = C.Private then
+                          type_fail decl.span
+                            "a public open function cannot expose private type '%s' in a \
+                             dispatch node"
+                            con.Types.name
+                      )
+                      group.open_con_infos;
+                  state.open_nodes <-
+                    state.open_nodes
+                    @ [ { open_node = node; open_node_override = false } ]
+                )
+                checked.open_groups;
+              patch_checks :=
+                (checked, owner, target, Module_iface.Extend, decl.span) :: !patch_checks;
+              open_patches :=
+                {
+                  Module_iface.patch_owner = owner;
+                  patch_name = target;
+                  patch_kind = Module_iface.Extend;
+                  patch_nodes =
+                    List.map
+                      (fun (group : Infer.open_group) -> group.open_node)
+                      checked.open_groups;
+                }
+                :: !open_patches
+        )
+      | C.D_override (qname, arms) -> (
+          let path = qname in
+          if not is_root then
+            type_fail decl.span
+              "`override` is only allowed in the root entry module, not in library \
+               module %s"
+              name;
+          match resolve_open_path path with
+          | None ->
+              module_fail decl.span "unknown open function %s"
+                (String.concat "." (List.map text path))
+          | Some (owner, target, state) ->
+              let info = state.open_info in
+              let value_count = List.length info.open_decl_layout.value_positions in
+              let layout =
+                Infer.patch_layout ~dispatch_vars:info.open_decl_layout.dispatch_vars
+                  ~dispatch_positions:info.open_decl_layout.dispatch_positions
+                  ~value_count
+              in
+              let checked =
+                Infer.check_open_patch env ~span:decl.span ~scheme:info.open_decl_scheme
+                  ~layout ~arms
+              in
+              List.iter
+                (fun (group : Infer.open_group) ->
+                  let node = group.open_node in
+                  match
+                    List.find_opt
+                      (fun (entry : open_node_state) ->
+                        Open_dispatch.equal_node entry.open_node node
+                      )
+                      state.open_nodes
+                  with
+                  | None ->
+                      type_fail decl.span
+                        "override target node %s does not exist for %s.%s"
+                        (Open_dispatch.render_node node)
+                        owner target
+                  | Some entry ->
+                      if entry.open_node_override then
+                        type_fail decl.span
+                          "dispatch node %s of %s.%s is already overridden in this World"
+                          (Open_dispatch.render_node node)
+                          owner target;
+                      entry.open_node_override <- true
+                )
+                checked.open_groups;
+              patch_checks :=
+                (checked, owner, target, Module_iface.Override, decl.span)
+                :: !patch_checks;
+              open_patches :=
+                {
+                  Module_iface.patch_owner = owner;
+                  patch_name = target;
+                  patch_kind = Module_iface.Override;
+                  patch_nodes =
+                    List.map
+                      (fun (group : Infer.open_group) -> group.open_node)
+                      checked.open_groups;
+                }
+                :: !open_patches
+        )
+      | _ -> ()
+    )
+    program;
   let defaults, dictionaries =
     check_dictionaries ~env ~value_target ~traits ~explicit ~derived program
   in
@@ -1116,12 +1527,14 @@ let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
   let iface =
     Module_iface.create ~kinds:headers.kinds ~types:headers.types
       ~values:(Names.bindings !exported_values)
-      ~patterns:!exported_patterns ~traits ~instances
+      ~patterns:!exported_patterns ~traits ~instances ~open_fns:(List.rev !open_decls)
+      ~open_patches:(List.rev !open_patches)
   in
   Option.iter
     (fun lowering ->
-      lower_program lowering ~name ~headers ~program ~imports ~env ~value_target
-        ~typed_patterns ~groups ~recursive ~typed_values ~traits ~defaults ~dictionaries
+      lower_program lowering ~world ~open_checks ~patch_checks:(List.rev !patch_checks)
+        ~name ~headers ~program ~imports ~env ~value_target ~typed_patterns ~groups
+        ~recursive ~typed_values ~traits ~defaults ~dictionaries
     )
     lowering;
   { name; iface; typed }
@@ -1184,16 +1597,17 @@ let check_sources_with ?root ~lowering sources =
           )
         order
     in
+    let world = make_open_world () in
     let* core = Frontend.load_stdlib () in
     let core =
-      check_program ~lowering ~name:"Core" ~is_stdlib:true ~is_root:false
+      check_program ~lowering ~world ~name:"Core" ~is_stdlib:true ~is_root:false
         ~interfaces:Names.empty ~prior_traits:[] ~prior_instances:[] core
     in
     let _, _, _, checked =
       List.fold_left
         (fun (interfaces, prior_traits, prior_instances, acc) (input : input) ->
           let checked =
-            check_program ~lowering ~name:input.name ~is_stdlib:false
+            check_program ~lowering ~world ~name:input.name ~is_stdlib:false
               ~is_root:(root = Some input.name) ~interfaces ~prior_traits ~prior_instances
               input.program
           in
@@ -1210,6 +1624,23 @@ let check_sources_with ?root ~lowering sources =
         )
         ordered
     in
+    Hashtbl.iter
+      (fun _ (state : open_state) ->
+        let nodes =
+          List.map (fun (entry : open_node_state) -> entry.open_node) state.open_nodes
+        in
+        Open_dispatch.missing_intersections nodes
+        |> List.iter (fun (left, right, merged) ->
+            type_fail state.open_info.open_decl_span
+              "open function %s is not closed under intersection: %s and %s intersect at \
+               %s; add the missing node with `extend`"
+              state.open_info.open_decl_name
+              (Open_dispatch.render_node left)
+              (Open_dispatch.render_node right)
+              (Open_dispatch.render_node merged)
+        )
+      )
+      world.opens;
     Ok (List.rev checked)
   with
   | Module_error error

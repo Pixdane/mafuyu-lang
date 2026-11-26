@@ -2791,3 +2791,507 @@ let check_pattern env span params result result_rhs =
       ( { pattern_scheme = build_scheme arguments; bidirectional = false },
         Typed_ast.View (partial, typed)
       )
+
+(* ------------------------------------------------------------------ *)
+(* Open multiple dispatch (Phase 3b)                                   *)
+(* ------------------------------------------------------------------ *)
+
+type open_layout = {
+  dispatch_vars : string list;
+  dispatch_positions : int list;
+  value_positions : int list;
+  value_param_index : int list;
+}
+(** Layout of an open function's dispatch scrutinee: which positions carry [type a]
+    patterns, which carry value arguments, and how those value positions map back to the
+    signature's parameter order. *)
+
+type open_group = {
+  open_node : Open_dispatch.type_pat list;
+  open_rep_ids : int list;
+      (** Evidence id of the [TypeRep] of each canonical node variable, in order. *)
+  open_arms : Typed_ast.arm list;
+  open_value_types : Types.t list;  (** Value-slot types, in scrutinee order. *)
+  open_result : Types.t;
+  open_con_infos : (int * Types.tcon_info) list;
+      (** Nominal constructors mentioned by the node, for ownership and visibility. *)
+}
+
+type open_checked = {
+  open_layout : open_layout;
+  open_dimensions : int;
+  open_dispatch_rep_ids : int list;
+      (** Evidence id of the [TypeRep] premise for each dispatched dimension. *)
+  open_premise_ids : int list;
+      (** Evidence id of every runtime (non-zero-slot) signature premise, in order. *)
+  open_value_param_index : int list;
+  open_groups : open_group list;
+}
+
+let open_error span format =
+  Printf.ksprintf (fun message -> error span "%s" message) format
+
+let rec arrow_parts acc typ =
+  match Types.repr typ with
+  | Types.TArrow (domain, codomain) -> arrow_parts (domain :: acc) codomain
+  | result -> (List.rev acc, result)
+
+let pattern_position span arity (pattern : Core_ast.pattern) index =
+  if arity = 1 then pattern
+  else
+    match pattern.Core_ast.node with
+    | Core_ast.P_tuple elements when List.length elements = arity ->
+        List.nth elements index
+    | _ ->
+        open_error span
+          "open dispatch requires a %d-tuple pattern covering every dispatched type and \
+           value argument"
+          arity
+
+let instantiate_scheme ctx scheme =
+  let binders, constraints, body = peel_leading scheme in
+  let mapping =
+    List.map
+      (fun (binder : Types.binder) ->
+        (binder.binder_id, Types.fresh_from_binder ~level:ctx.st.level binder)
+      )
+      binders
+  in
+  ( binders,
+    mapping,
+    List.map (Types.subst_constraint mapping) constraints,
+    Types.subst mapping body
+  )
+
+let premise_ids constraints =
+  List.map
+    (fun constraint_ ->
+      if Evidence.is_zero_slot_constraint constraint_ then 0 else Evidence.fresh_var ()
+    )
+    constraints
+
+let type_rep_premise constraints ids predicate =
+  let rec find constraints ids =
+    match (constraints, ids) with
+    | constraint_ :: rest, id :: rest_ids -> (
+        match constraint_ with
+        | Types.CPred head -> (
+            match Types.spine head with
+            | Types.TCon info, [ argument ]
+              when Types.is_core "TypeRep" info && Types.equal argument predicate ->
+                Some id
+            | _ -> find rest rest_ids
+          )
+        | _ -> find rest rest_ids
+      )
+    | _ -> None
+  in
+  find constraints ids
+
+(** Shared clause checker for [open], [extend] and [override]. *)
+let check_open_arms env ~span ~scheme ~layout ~arms ~require_root =
+  let ctx = make_context env in
+  ctx.st.level <- 1;
+  let binders, _, body0 = peel_leading scheme in
+  let binder_by_name name =
+    List.find_opt
+      (fun (binder : Types.binder) -> String.equal binder.binder_name name)
+      binders
+  in
+  List.iter
+    (fun name ->
+      match binder_by_name name with
+      | Some binder ->
+          if not (Types.equal_kind binder.Types.binder_kind Types.KType) then
+            open_error span
+              "dispatching on type variable '%s' requires kind Type, but it has kind %s"
+              name
+              (Types.show_kind binder.Types.binder_kind)
+      | None ->
+          open_error span
+            "dispatched type variable '%s' is not quantified by the open function's \
+             signature"
+            name
+    )
+    layout.dispatch_vars;
+  let parameter_types, _ = arrow_parts [] body0 in
+  if List.length layout.value_positions <> List.length parameter_types then
+    open_error span
+      "the dispatch scrutinee covers %d value arguments but the signature takes %d"
+      (List.length layout.value_positions)
+      (List.length parameter_types);
+  if layout.dispatch_positions = [] then
+    open_error span
+      "an open function must dispatch on at least one `type` argument in its match";
+  let arity =
+    List.length layout.dispatch_positions + List.length layout.value_positions
+  in
+  let _, constraints0, _ = peel_leading scheme in
+  let premise_ids0 = premise_ids constraints0 in
+  let dispatch_rep_ids =
+    List.map
+      (fun name ->
+        let binder =
+          match binder_by_name name with Some binder -> binder | None -> assert false
+        in
+        match type_rep_premise constraints0 premise_ids0 (Types.TBound binder) with
+        | Some id when id <> 0 -> id
+        | _ ->
+            open_error span
+              "open function signature must list an explicit `TypeRep %s` premise" name
+      )
+      layout.dispatch_vars
+  in
+  let runtime_premise_ids = List.filter (fun id -> id <> 0) premise_ids0 in
+  let plans =
+    List.map
+      (fun (arm : Core_ast.arm) ->
+        let arm =
+          let stripped = strip_pattern_annotation arm.arm_pattern in
+          if stripped == arm.arm_pattern then arm else { arm with arm_pattern = stripped }
+        in
+        let arm_binders = quantifiers ctx arm.arm_vars in
+        List.iter
+          (fun (binder : Types.binder) ->
+            if not (Types.equal_kind binder.binder_kind Types.KType) then
+              open_error arm.arm_pattern.span
+                "a dispatch type pattern variable must have kind Type, but '%s' has kind \
+                 %s"
+                binder.binder_name
+                (Types.show_kind binder.binder_kind)
+          )
+          arm_binders;
+        let scope =
+          List.map
+            (fun (binder : Types.binder) -> (binder.binder_name, Types.TBound binder))
+            arm_binders
+        in
+        let types =
+          List.map
+            (fun position ->
+              let element = pattern_position span arity arm.arm_pattern position in
+              match element.Core_ast.node with
+              | Core_ast.P_type typ -> (
+                  try Kind.resolve ~scope ~expected:Types.KType env.kinds typ
+                  with Kind.Error diagnostic -> raise (Error diagnostic)
+                )
+              | Core_ast.P_wild ->
+                  (* Each type-position wildcard is an independent fresh node variable. *)
+                  Types.TBound (Types.fresh_binder ~name:"_" Types.KType)
+              | _ ->
+                  open_error element.span
+                    "open dispatch requires a `type` pattern or `_` at every dispatched \
+                     position"
+            )
+            layout.dispatch_positions
+        in
+        let conversion =
+          try Open_dispatch.of_types types
+          with Open_dispatch.Error message -> open_error span "%s" message
+        in
+        let values =
+          List.map
+            (fun position ->
+              let element = pattern_position span arity arm.arm_pattern position in
+              ( match element.Core_ast.node with
+              | Core_ast.P_type _ ->
+                  open_error element.span
+                    "a type pattern may only appear at a dispatched position"
+              | _ -> ()
+              );
+              element
+            )
+            layout.value_positions
+        in
+        (conversion, arm_binders, values, arm)
+      )
+      arms
+  in
+  let groups = ref [] in
+  List.iter
+    (fun (conversion, arm_binders, values, arm) ->
+      let node = conversion.Open_dispatch.node in
+      match
+        List.find_opt
+          (fun (candidate, _, _, _) -> Open_dispatch.equal_node candidate node)
+          !groups
+      with
+      | Some _ ->
+          groups :=
+            List.map
+              (fun (candidate, infos, clauses, first) ->
+                if Open_dispatch.equal_node candidate node then
+                  ( candidate,
+                    infos,
+                    (conversion, arm_binders, values, arm) :: clauses,
+                    first
+                  )
+                else (candidate, infos, clauses, first)
+              )
+              !groups
+      | None ->
+          groups :=
+            !groups
+            @ [
+                ( node,
+                  conversion.Open_dispatch.infos,
+                  [ (conversion, arm_binders, values, arm) ],
+                  conversion.Open_dispatch.variables
+                );
+              ]
+    )
+    plans;
+  if
+    require_root
+    && not
+         (List.exists
+            (fun (node, _, _, _) ->
+              Open_dispatch.is_root (List.length layout.dispatch_positions) node
+            )
+            !groups
+         )
+  then
+    open_error span
+      "an open function's base definition must contain the all-wildcard root node %s"
+      (Open_dispatch.render_node
+         (Open_dispatch.root (List.length layout.dispatch_positions))
+      );
+  let checked_groups =
+    List.map
+      (fun (node, infos, clauses, _) ->
+        let saved_givens = ctx.st.givens in
+        Fun.protect
+          ~finally:(fun () -> ctx.st.givens <- saved_givens)
+          (fun () ->
+            let saved_level = ctx.st.level and saved_lock = ctx.st.lock in
+            ctx.st.level <- saved_level + 1;
+            ctx.st.lock <- saved_level + 1;
+            let group_binders, mapping, constraints, body =
+              instantiate_scheme ctx scheme
+            in
+            let all_parameters, result = arrow_parts [] body in
+            let slot_types =
+              List.map (List.nth all_parameters) layout.value_param_index
+            in
+            let ids = premise_ids constraints in
+            List.iter2
+              (fun constraint_ id ->
+                add_given ctx constraint_
+                  (if id = 0 then Evidence.Ev_zero else Evidence.Ev_var id)
+              )
+              constraints ids;
+            let dispatch_types =
+              List.map
+                (fun name ->
+                  match
+                    List.find_opt
+                      (fun (binder : Types.binder) -> String.equal binder.binder_name name)
+                      group_binders
+                  with
+                  | Some binder -> List.assoc binder.binder_id mapping
+                  | None -> assert false
+                )
+                layout.dispatch_vars
+            in
+            List.iter
+              (fun predicate ->
+                match type_rep_premise constraints ids predicate with
+                | Some id when id <> 0 -> ()
+                | _ ->
+                    open_error span
+                      "internal error: dispatched type variable lost its TypeRep premise"
+              )
+              dispatch_types;
+            let variable_count = Open_dispatch.var_count node in
+            let skolems =
+              Array.init variable_count (fun index ->
+                  Types.skolem_from_binder ~level:ctx.st.level
+                    (Types.fresh_binder ~name:(Printf.sprintf "t%d" index) Types.KType)
+              )
+            in
+            let node_types = Open_dispatch.to_types ~vars:skolems ~infos node in
+            List.iter2
+              (fun dispatch node_type -> unify_at ctx ~span dispatch node_type)
+              dispatch_types node_types;
+            let rep_ids = Array.init variable_count (fun _ -> Evidence.fresh_var ()) in
+            List.iteri
+              (fun index skolem ->
+                add_given ctx
+                  (Types.CPred (type_rep_predicate ctx span skolem))
+                  (Evidence.Ev_var rep_ids.(index))
+              )
+              (Array.to_list skolems);
+            if slot_types = [] && List.length clauses <> 1 then
+              open_error span
+                "a dispatch node with no value arguments accepts exactly one clause";
+            let typed_arms =
+              List.rev_map
+                (fun (conversion, arm_binders, values, (arm : Core_ast.arm)) ->
+                  let arm_scope =
+                    List.filter_map
+                      (fun (binder : Types.binder) ->
+                        match
+                          List.assoc_opt binder.binder_id
+                            conversion.Open_dispatch.variables
+                        with
+                        | Some index -> Some (binder.binder_name, skolems.(index))
+                        | None -> None
+                      )
+                      arm_binders
+                  in
+                  let ctx_branch =
+                    {
+                      ctx with
+                      type_scope = arm_scope @ ctx.type_scope;
+                      equations = ref !(ctx.equations);
+                    }
+                  in
+                  let rec check_values types patterns =
+                    match (types, patterns) with
+                    | [], [] -> ([], [])
+                    | ty :: types, pattern :: patterns ->
+                        let typed, bound = check_pattern_node ctx_branch pattern ty in
+                        let typed_rest, bound_rest = check_values types patterns in
+                        (typed :: typed_rest, bound @ bound_rest)
+                    | _ -> open_error span "internal error: value slot mismatch"
+                  in
+                  let typed_values, bindings = check_values slot_types values in
+                  let ctx_body =
+                    {
+                      ctx_branch with
+                      locals = bindings @ ctx_branch.locals;
+                      mono_local = true;
+                    }
+                  in
+                  let body = check_expr ctx_body arm.arm_body result in
+                  solve_wanted ctx ~final:false;
+                  let value_type = Types.TTuple slot_types in
+                  let pattern =
+                    Typed_ast.at arm.arm_pattern.span value_type
+                      (Typed_ast.P_tuple typed_values)
+                  in
+                  { Typed_ast.arm_vars = []; arm_pattern = pattern; arm_body = body }
+                )
+                clauses
+            in
+            ctx.st.level <- saved_level;
+            ctx.st.lock <- saved_lock;
+            {
+              open_node = node;
+              open_rep_ids = Array.to_list rep_ids;
+              open_arms = typed_arms;
+              open_value_types = slot_types;
+              open_result = result;
+              open_con_infos = infos;
+            }
+          )
+      )
+      !groups
+  in
+  ctx.st.level <- 0;
+  {
+    open_layout = layout;
+    open_dimensions = List.length layout.dispatch_positions;
+    open_dispatch_rep_ids = dispatch_rep_ids;
+    open_premise_ids = runtime_premise_ids;
+    open_value_param_index = layout.value_param_index;
+    open_groups = checked_groups;
+  }
+
+(** Parse the pure-dispatch body of a base [open]:
+    [fun p1 .. pm -> (match (type a, p1, ...) with ... : result)]. *)
+let open_layout_of_value env ~span scheme value =
+  let rec unwrap parameters expr =
+    match expr.Core_ast.node with
+    | Core_ast.E_fun (pattern, body) -> unwrap (pattern :: parameters) body
+    | Core_ast.E_annot (inner, _) -> (List.rev parameters, inner)
+    | _ ->
+        open_error expr.Core_ast.span
+          "an open function body must be a single top-level match covered by the result \
+           annotation"
+  in
+  let parameters, match_expr = unwrap [] value in
+  let scrutinee, arms =
+    match match_expr.Core_ast.node with
+    | Core_ast.E_match (scrutinee, arms) -> (scrutinee, arms)
+    | _ ->
+        open_error match_expr.Core_ast.span
+          "an open function body must be exactly one match expression"
+  in
+  let binders, _, _ = peel_leading scheme in
+  let binder_names =
+    List.map (fun (binder : Types.binder) -> binder.binder_name) binders
+  in
+  let parameter_name (pattern : Core_ast.pattern) =
+    match strip_pattern_annotation pattern with
+    | { Core_ast.node = Core_ast.P_var name; _ } -> text name
+    | _ ->
+        open_error pattern.span
+          "every open function parameter must be a plain variable bound in the dispatch \
+           tuple"
+  in
+  let parameter_names = List.map parameter_name parameters in
+  let elements =
+    match scrutinee.Core_ast.node with
+    | Core_ast.E_tuple elements -> elements
+    | _ -> [ scrutinee ]
+  in
+  let dispatch_vars = ref [] and dispatch_positions = ref [] in
+  let value_positions = ref [] and value_param_index = ref [] in
+  List.iteri
+    (fun position element ->
+      match element.Core_ast.node with
+      | Core_ast.E_type { Core_ast.node = Core_ast.T_var name; _ }
+        when List.mem (text name) binder_names ->
+          dispatch_vars := text name :: !dispatch_vars;
+          dispatch_positions := position :: !dispatch_positions
+      | Core_ast.E_var [ name ] when List.mem (text name) parameter_names ->
+          let name = text name in
+          let index =
+            let rec find index = function
+              | [] -> open_error element.span "internal error: unbound open parameter"
+              | candidate :: rest ->
+                  if String.equal candidate name then index else find (index + 1) rest
+            in
+            find 0 parameter_names
+          in
+          value_positions := position :: !value_positions;
+          value_param_index := index :: !value_param_index
+      | _ ->
+          open_error element.span
+            "the dispatch scrutinee must contain `type a` arguments and the function's \
+             value parameters"
+    )
+    elements;
+  let dispatch_vars = List.rev !dispatch_vars
+  and dispatch_positions = List.rev !dispatch_positions
+  and value_positions = List.rev !value_positions
+  and value_param_index = List.rev !value_param_index in
+  let sorted = List.sort compare value_param_index in
+  let expected = List.init (List.length parameters) Fun.id in
+  if sorted <> expected then
+    open_error span
+      "the dispatch scrutinee must bind every function parameter exactly once";
+  ignore env;
+  ({ dispatch_vars; dispatch_positions; value_positions; value_param_index }, arms)
+
+let check_open env ~span ~scheme ~value =
+  let layout, arms = open_layout_of_value env ~span scheme value in
+  check_open_arms env ~span ~scheme ~layout ~arms ~require_root:true
+
+let patch_layout ~dispatch_vars ~dispatch_positions ~value_count =
+  let all = List.init (List.length dispatch_positions + value_count) Fun.id in
+  let value_positions =
+    List.filter (fun position -> not (List.mem position dispatch_positions)) all
+  in
+  if List.length value_positions <> value_count then
+    invalid_arg "Infer.patch_layout: dispatch positions out of range";
+  {
+    dispatch_vars;
+    dispatch_positions;
+    value_positions;
+    value_param_index = List.init value_count Fun.id;
+  }
+
+let check_open_patch env ~span ~scheme ~layout ~arms =
+  check_open_arms env ~span ~scheme ~layout ~arms ~require_root:false

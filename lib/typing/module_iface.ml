@@ -10,6 +10,26 @@ type t = {
   constructors : Kind.constructor Names.t;
   traits : Trait_check.trait_info list;
   instances : Trait_check.instance_info list;
+  open_fns : open_decl list;
+  open_patches : open_patch list;
+}
+
+and open_decl = {
+  open_decl_name : string;
+  open_decl_span : Span.t;
+  open_decl_visibility : Core_ast.visibility;
+  open_decl_scheme : Types.t;
+  open_decl_layout : Infer.open_layout;
+  open_decl_nodes : Open_dispatch.type_pat list list;
+}
+
+and open_patch_kind = Extend | Override
+
+and open_patch = {
+  patch_owner : string;
+  patch_name : string;
+  patch_kind : open_patch_kind;
+  patch_nodes : Open_dispatch.type_pat list list;
 }
 
 let method_key (trait : Trait_check.trait_info) index =
@@ -53,7 +73,7 @@ let unqualified_methods traits =
     Names.empty traits
   |> Names.filter_map (fun _ candidate -> candidate)
 
-let create ~kinds ~types ~values ~patterns ~traits ~instances =
+let create ~kinds ~types ~values ~patterns ~traits ~instances ~open_fns ~open_patches =
   (* The stamp is identity; variance and role are scope-specific facts. Substitute
      the export view everywhere, including aliases, field schemes and predicates. *)
   let views = Hashtbl.create 8 in
@@ -186,6 +206,13 @@ let create ~kinds ~types ~values ~patterns ~traits ~instances =
         );
     traits;
     instances = List.map (Trait_check.map_instance_types export) instances;
+    open_fns =
+      List.map
+        (fun (decl : open_decl) ->
+          { decl with open_decl_scheme = export decl.open_decl_scheme }
+        )
+        open_fns;
+    open_patches;
   }
 
 let find_kind t name = Names.find_opt name t.kinds
@@ -199,6 +226,14 @@ let find_value_target t name =
 
 let find_value t name = Option.map fst (find_value_target t name)
 let find_pattern t name = Names.find_opt name t.patterns
+let open_fns t = t.open_fns
+let open_patches t = t.open_patches
+
+let find_open t name =
+  List.find_opt
+    (fun (decl : open_decl) -> String.equal decl.open_decl_name name)
+    t.open_fns
+
 let find_constructor t name = Names.find_opt name t.constructors
 
 let values t =

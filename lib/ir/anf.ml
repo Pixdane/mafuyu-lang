@@ -62,6 +62,8 @@ and rhs =
   | Neg of atom
   | Call of atom * atom
   | Memo_apply of D.local * int * D.global * atom
+  | Dispatch of int * atom list * atom list * atom list
+(* dispatch id, reps, original evidence, value arguments *)
 
 and term = { node : node; span : Span.t }
 
@@ -81,6 +83,8 @@ type top =
   | Builtin of D.global * string * Span.t
   | Bindings of bool * (D.global * term) list
   | Dictionaries of (D.global * term) list
+  | Dispatch_table of int * D.dispatch_entry list
+(* dispatch id, entries (node, handler, override) compiled in this module *)
 
 type modul = { name : string; declarations : top list }
 
@@ -101,6 +105,21 @@ let lower (input : D.modul) : modul =
     let span = expr.D.span in
     match expr.D.node with
     | D.Var variable -> kont.k (Var variable)
+    | D.Dispatch (id, reps, evidence, values) ->
+        lower_atoms reps (fun reps ->
+            lower_atoms evidence (fun evidence ->
+                lower_atoms values (fun values ->
+                    let value = fresh () in
+                    mk span
+                      (Let
+                         ( value,
+                           Dispatch (id, reps, evidence, values),
+                           kont.k (Var (D.Local value))
+                         )
+                      )
+                )
+            )
+        )
     | D.Literal literal -> kont.k (Literal literal)
     | D.Constructor constructor -> kont.k (Constructor constructor)
     | D.Tuple items ->
@@ -529,5 +548,6 @@ let lower (input : D.modul) : modul =
               (fun (global, expr) -> (global, lower_expr expr (ret expr.D.span)))
               bindings
           )
+    | D.Dispatch_table (id, entries) -> Dispatch_table (id, entries)
   in
   { name = input.D.name; declarations = List.map lower_top input.D.declarations }
