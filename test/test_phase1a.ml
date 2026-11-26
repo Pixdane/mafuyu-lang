@@ -669,7 +669,7 @@ let test_opaque_variance_checked () =
     | _ -> Alcotest.failf "expected one opaque parameter for %s" name
   in
   let check name variance =
-    Alcotest.check Alcotest.bool name true (parameter name = (variance, Core_ast.Nominal))
+    Alcotest.check Alcotest.bool name true (parameter name = (variance, Types.Nominal))
   in
   check "Default" Types.Invariant;
   check "Positive" Types.Covariant;
@@ -755,13 +755,22 @@ let test_check_modules_reads_files () =
 (* ------------------------------------------------------------------ *)
 
 let int_type =
-  Types.TCon (Types.make_con ~name:"Int" ~kind:Types.KType ~variances:[] ~roles:[])
+  Types.TCon
+    (Types.make_con ~origin_module:"Test" ~visibility:Core_ast.Public ~name:"Int"
+       ~kind:Types.KType ~variances:[] ~roles:[]
+    )
 
 let string_type =
-  Types.TCon (Types.make_con ~name:"String" ~kind:Types.KType ~variances:[] ~roles:[])
+  Types.TCon
+    (Types.make_con ~origin_module:"Test" ~visibility:Core_ast.Public ~name:"String"
+       ~kind:Types.KType ~variances:[] ~roles:[]
+    )
 
 let bool_type =
-  Types.TCon (Types.make_con ~name:"Bool" ~kind:Types.KType ~variances:[] ~roles:[])
+  Types.TCon
+    (Types.make_con ~origin_module:"Test" ~visibility:Core_ast.Public ~name:"Bool"
+       ~kind:Types.KType ~variances:[] ~roles:[]
+    )
 
 let arrow left right = Types.TArrow (left, right)
 let tuple elements = Types.TTuple elements
@@ -872,6 +881,31 @@ let test_unify_blocked_tail_does_not_hide_clash () =
   | Error (Unify.Clash _) -> ()
   | Error Unify.Blocked -> Alcotest.fail "locked tail hid a known field mismatch"
   | Ok () -> Alcotest.fail "incompatible field types unified"
+
+let test_qualified_unification_preserves_premises () =
+  let head =
+    Types.TCon
+      (Types.make_con ~origin_module:"Test" ~visibility:Core_ast.Public ~name:"Guard"
+         ~kind:(Types.KArrow (Types.KType, Types.KConstraint))
+         ~variances:[ Types.Invariant ] ~roles:[ Types.Nominal ]
+      )
+  in
+  let predicate ty = Types.CPred (Types.TApp (head, ty)) in
+  let scheme name =
+    let binder = Types.fresh_binder ~name Types.KType in
+    let bound = Types.TBound binder in
+    Types.TForall ([ binder ], Types.TQual ([ predicate bound ], arrow bound int_type))
+  in
+  ( match Unify.unify (scheme "a") (scheme "b") with
+  | Ok () -> ()
+  | Error diagnostic -> Alcotest.fail (Unify.show_error diagnostic)
+  );
+  let a = Types.TQual ([ predicate int_type ], int_type) in
+  let b = Types.TQual ([ predicate bool_type ], int_type) in
+  match Unify.unify a b with
+  | Error (Unify.Clash _) -> ()
+  | Error Unify.Blocked -> Alcotest.fail "rigid premise mismatch was deferred"
+  | Ok () -> Alcotest.fail "different premises unified"
 
 let test_shared_tail_record_extensions () =
   ignore
@@ -1040,6 +1074,8 @@ let unify_cases =
     case "gadt-touchable-guard" test_unify_touchable_guard_blocks_outer_meta;
     case "hard-clash-takes-precedence" test_unify_prefers_hard_clash;
     case "blocked-tail-does-not-hide-clash" test_unify_blocked_tail_does_not_hide_clash;
+    case "qualified-unification-preserves-premises"
+      test_qualified_unification_preserves_premises;
   ]
 
 let () =

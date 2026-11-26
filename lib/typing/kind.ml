@@ -14,6 +14,9 @@ type nominal = {
   layout : nominal_layout;
   constructors : (string * constructor) list;
   fields : (string * Types.t) list;
+  parameters : Types.binder list;
+  export_variances : Types.variance list;
+  newtype_rhs : (Types.binder list * Types.t) option;
 }
 
 type type_entry =
@@ -122,11 +125,10 @@ type param = {
   p_kind : Types.kind;
   p_decl : C.variance;
   p_role : C.role;
-  p_derive : bool;
 }
 
-let make_params ~lookup_kind ~builtin ~relaxed ~allow_constraint span
-    (params : C.ty_param list) : param list =
+let make_params ~lookup_kind ~relaxed ~allow_constraint span (params : C.ty_param list) :
+    param list =
   let seen = Hashtbl.create (max 4 (List.length params)) in
   List.map
     (fun (p : C.ty_param) ->
@@ -150,7 +152,6 @@ let make_params ~lookup_kind ~builtin ~relaxed ~allow_constraint span
         p_kind = kind;
         p_decl = p.param_variance;
         p_role = p.param_role;
-        p_derive = p.param_variance = C.Infer && not builtin;
       }
     )
     params
@@ -161,6 +162,31 @@ let initial_variance ~builtin (p : param) =
   | C.Covariant -> Covariant
   | C.Contravariant -> Contravariant
   | C.Infer -> if builtin then Invariant else Bivariant
+
+let join_role (a : Types.role) (b : Types.role) : Types.role =
+  match (a, b) with
+  | Types.Nominal, _ | _, Types.Nominal -> Types.Nominal
+  | _ -> Types.Representational
+
+let role_of_param (p : param) : Types.role =
+  match p.p_role with
+  | C.Nominal -> Types.Nominal
+  | C.Infer_role -> Types.Representational
+
+let builtin_type_roles name (params : param list) : Types.role list =
+  match name with
+  | "->" | "Rec" | "Variant" | "Ref" | "Array" ->
+      List.map (fun _ -> Types.Representational) params
+  | "Any" | "Set" | "Map" -> List.map (fun _ -> Types.Nominal) params
+  | _ -> List.map role_of_param params
+
+(* The interface of a [pub opaque] nominal exposes the variance that the author
+   explicitly wrote, otherwise invariant.  Roles always export as nominal. *)
+let export_variance_of_param (p : param) : Types.variance =
+  match p.p_decl with
+  | C.Covariant -> Covariant
+  | C.Contravariant -> Contravariant
+  | C.Invariant | C.Infer -> Invariant
 
 let fold_param_kinds (ps : param list) result =
   fold_arrows (List.map (fun p -> p.p_kind) ps) result
@@ -302,8 +328,12 @@ let rec resolve_internal ?expected ~env ~scope ~active ~depth (t : C.typ) : Type
         in
         let body = resolve_internal ~env ~scope ~active ~depth body in
         TForall (binders, body)
-    | C.T_qualified _ ->
-        error t.C.span "qualified types require the constraint solver (Phase 2)"
+    | C.T_qualified (constraints, body) ->
+        let constraints =
+          List.map (resolve_constraint ~env ~scope ~active ~depth) constraints
+        in
+        let body = resolve_internal ~env ~scope ~active ~depth ?expected body in
+        Types.qualify constraints body
     | C.T_row (items, tail) ->
         resolve_row ~env ~scope ~active ~depth ~span:t.C.span ~expected items tail
   in
@@ -349,13 +379,17 @@ and expand_alias ~env ~scope ~active ~depth ~span q ~params ~body args =
   apply_spine ~env ~scope ~active:(key :: active) ~depth:(depth + 1) ~span body extra
 
 and apply_spine ~env ~scope ~active ~depth ~span head args =
-  match args with
-  | [] -> head
-  | a1 :: a2 :: rest when is_builtin_arrow env head ->
+  match (Types.repr head, args) with
+  | _, [] -> head
+  | TCon info, _ when Types.is_core "Coercible" info ->
+      apply_coercible_spine ~env ~scope ~active ~depth ~span head args
+  | TCon info, _ when Types.is_core "TypeRep" info ->
+      apply_type_rep_spine ~env ~scope ~active ~depth ~span head args
+  | _, a1 :: a2 :: rest when is_builtin_arrow env head ->
       let a1 = resolve_internal ~env ~scope ~active ~depth ~expected:KType a1 in
       let a2 = resolve_internal ~env ~scope ~active ~depth ~expected:KType a2 in
       apply_spine ~env ~scope ~active ~depth ~span (TArrow (a1, a2)) rest
-  | arg :: rest -> (
+  | _, arg :: rest -> (
       match Types.kind_of head with
       | KArrow (parameter, _) ->
           let arg = resolve_internal ~env ~scope ~active ~depth ~expected:parameter arg in
@@ -370,6 +404,42 @@ and apply_spine ~env ~scope ~active ~depth ~span head args =
       | _ ->
           error span "type constructor is applied to an argument but has no function kind"
     )
+
+(** [Coercible] is declared over an erased kind placeholder [k]: both arguments may have
+    any concrete kind, provided they agree. *)
+and apply_coercible_spine ~env ~scope ~active ~depth ~span head args =
+  match args with
+  | [] -> head
+  | first :: rest -> (
+      let first = resolve_internal ~env ~scope ~active ~depth first in
+      let first_kind = Types.kind_of first in
+      match rest with
+      | [] -> TApp (head, first)
+      | second :: extra ->
+          let second =
+            resolve_internal ~env ~scope ~active ~depth ~expected:first_kind second
+          in
+          let applied = TApp (TApp (head, first), second) in
+          apply_spine ~env ~scope ~active ~depth ~span applied extra
+    )
+
+and kind_allowed_for_type_rep = function
+  | KConstraint | KTraits -> false
+  | kind -> not (kind_has_constraint kind)
+
+(** [TypeRep] also uses an erased kind placeholder and accepts any concrete non-constraint
+    kind. *)
+and apply_type_rep_spine ~env ~scope ~active ~depth ~span head args =
+  match args with
+  | [] -> head
+  | arg :: rest ->
+      let arg = resolve_internal ~env ~scope ~active ~depth arg in
+      let kind = Types.kind_of arg in
+      if not (kind_allowed_for_type_rep kind) then begin
+        error span "TypeRep expects a type of concrete kind but found %s"
+          (Types.show_kind kind)
+      end;
+      apply_spine ~env ~scope ~active ~depth ~span (TApp (head, arg)) rest
 
 and resolve_row ~env ~scope ~active ~depth ~span ~expected items tail =
   match items with
@@ -403,21 +473,35 @@ and resolve_row ~env ~scope ~active ~depth ~span ~expected items tail =
         )
         fields tail
 
-and check_constraint ~env ~scope ~active ~depth (c : C.constraint_) =
+and resolve_constraint ~env ~scope ~active ~depth (c : C.constraint_) : Types.constraint_
+    =
   match c.C.node with
-  | C.C_pred predicate ->
-      ignore (resolve_internal ~env ~scope ~active ~depth ~expected:KConstraint predicate)
+  | C.C_pred predicate -> (
+      let predicate =
+        resolve_internal ~env ~scope ~active ~depth ~expected:KConstraint predicate
+      in
+      match Types.spine predicate with
+      | TCon info, [ head; row ] when Types.is_core "RowFields" info ->
+          CRowFields (head, row)
+      | _ -> CPred predicate
+    )
   | C.C_lacks (row, members) ->
       let row = sym row in
-      ( match List.assoc_opt row scope with
-      | Some value ->
-          if not (Types.equal_kind (Types.kind_of value) KRow) then
-            error c.C.span "row variable '%s' in a lacks constraint has non-row kind" row
-      | None -> error c.C.span "unbound row variable '%s' in a lacks constraint" row
-      );
-      List.iter
-        (fun member -> ignore (resolve_internal ~env ~scope ~active ~depth member))
-        members
+      let row_type =
+        match List.assoc_opt row scope with
+        | Some value ->
+            if not (Types.equal_kind (Types.kind_of value) KRow) then
+              error c.C.span "row variable '%s' in a lacks constraint has non-row kind"
+                row;
+            value
+        | None -> error c.C.span "unbound row variable '%s' in a lacks constraint" row
+      in
+      CLacks
+        ( row_type,
+          List.map
+            (fun member -> resolve_internal ~env ~scope ~active ~depth member)
+            members
+        )
   | C.C_forall (qvars, constraints, body) ->
       let binders = make_quantifiers ~lookup_kind:env.lookup_kind c.C.span qvars in
       let scope =
@@ -425,20 +509,31 @@ and check_constraint ~env ~scope ~active ~depth (c : C.constraint_) =
           (fun scope (name, _) binder -> (sym name, TBound binder) :: scope)
           scope qvars binders
       in
-      List.iter (check_constraint ~env ~scope ~active ~depth) constraints;
-      ignore (resolve_internal ~env ~scope ~active ~depth ~expected:KConstraint body)
+      let premises =
+        List.map (resolve_constraint ~env ~scope ~active ~depth) constraints
+      in
+      let head = resolve_internal ~env ~scope ~active ~depth ~expected:KConstraint body in
+      CForall (binders, premises, head)
   | C.C_row_fields (predicate, row) ->
-      ignore (resolve_internal ~env ~scope ~active ~depth ~expected:KConstraint predicate);
-      ignore (resolve_internal ~env ~scope ~active ~depth ~expected:KRow row)
+      let predicate =
+        resolve_internal ~env ~scope ~active ~depth
+          ~expected:(KArrow (KType, KConstraint))
+          predicate
+      in
+      let row = resolve_internal ~env ~scope ~active ~depth ~expected:KRow row in
+      CRowFields (predicate, row)
 
 let resolve ?(scope = []) ?expected env typ =
   resolve_internal ?expected ~env ~scope ~active:[] ~depth:0 typ
+
+let constraint_in_scope env scope (c : C.constraint_) : Types.constraint_ =
+  resolve_constraint ~env ~scope ~active:[] ~depth:0 c
 
 (* ------------------------------------------------------------------ *)
 (* Signature closure                                                   *)
 (* ------------------------------------------------------------------ *)
 
-let close_signature ~env ~scope ~span (typ : C.typ) : Types.t =
+let infer_free_binders ~env ~span ~scope ~roots ~constraint_roots : Types.binder list =
   let module SMap = Map.Make (String) in
   let bound0 =
     List.fold_left
@@ -462,6 +557,22 @@ let close_signature ~env ~scope ~span (typ : C.typ) : Types.t =
   let extend binders bound =
     List.fold_left (fun map (name, kind) -> SMap.add name kind map) bound binders
   in
+  let special_core_app (t : C.typ) =
+    match t.C.node with
+    | C.T_app _ -> (
+        let head, args = flatten_ast_app t in
+        match head.C.node with
+        | C.T_con q -> (
+            match env.lookup_type (qtexts q) with
+            | Some (Nominal n) when Types.is_core "Coercible" n.info ->
+                Some (`Coercible args)
+            | Some (Nominal n) when Types.is_core "TypeRep" n.info -> Some (`TypeRep args)
+            | _ -> None
+          )
+        | _ -> None
+      )
+    | _ -> None
+  in
   let rec scan bound (t : C.typ) expected : Types.kind option =
     match t.C.node with
     | C.T_var name -> (
@@ -482,39 +593,72 @@ let close_signature ~env ~scope ~span (typ : C.typ) : Types.t =
         List.iter (fun item -> ignore (scan bound item (Some KType))) items;
         Some KType
     | C.T_app _ -> (
-        let head, args = flatten_ast_app t in
-        match head.C.node with
-        | C.T_var name when not (SMap.mem (sym name) bound) ->
-            let argument_kinds =
-              List.map
-                (fun arg ->
-                  match scan bound arg None with Some kind -> kind | None -> KType
-                )
-                args
+        match special_core_app t with
+        | Some (`Coercible [ first; second ]) ->
+            let first_kind =
+              match scan bound first None with Some kind -> kind | None -> KType
             in
-            let result = match expected with Some kind -> kind | None -> KType in
-            add (sym name) (fold_arrows argument_kinds result);
-            Some result
+            let second_kind =
+              match scan bound second (Some first_kind) with
+              | Some kind -> kind
+              | None -> first_kind
+            in
+            if not (Types.equal_kind first_kind second_kind) then begin
+              error t.C.span
+                "Coercible expects both arguments to have the same kind, but found %s \
+                 and %s"
+                (Types.show_kind first_kind) (Types.show_kind second_kind)
+            end;
+            Some KConstraint
+        | Some (`Coercible [ first ]) ->
+            let first_kind =
+              match scan bound first None with Some kind -> kind | None -> KType
+            in
+            Some (KArrow (first_kind, KConstraint))
+        | Some (`TypeRep [ argument ]) ->
+            let kind =
+              match scan bound argument None with Some kind -> kind | None -> KType
+            in
+            if not (kind_allowed_for_type_rep kind) then begin
+              error t.C.span "TypeRep expects a type of concrete kind but found %s"
+                (Types.show_kind kind)
+            end;
+            Some KConstraint
         | _ -> (
-            match scan bound head None with
-            | Some kind ->
-                let rec apply kind args =
-                  match args with
-                  | [] -> Some kind
-                  | arg :: rest -> (
-                      match kind with
-                      | KArrow (parameter, result) ->
-                          ignore (scan bound arg (Some parameter));
-                          apply result rest
-                      | _ ->
-                          List.iter (fun arg -> ignore (scan bound arg None)) args;
-                          None
+            let head, args = flatten_ast_app t in
+            match head.C.node with
+            | C.T_var name when not (SMap.mem (sym name) bound) ->
+                let argument_kinds =
+                  List.map
+                    (fun arg ->
+                      match scan bound arg None with Some kind -> kind | None -> KType
                     )
+                    args
                 in
-                apply kind args
-            | None ->
-                List.iter (fun arg -> ignore (scan bound arg None)) args;
-                None
+                let result = match expected with Some kind -> kind | None -> KType in
+                add (sym name) (fold_arrows argument_kinds result);
+                Some result
+            | _ -> (
+                match scan bound head None with
+                | Some kind ->
+                    let rec apply kind args =
+                      match args with
+                      | [] -> Some kind
+                      | arg :: rest -> (
+                          match kind with
+                          | KArrow (parameter, result) ->
+                              ignore (scan bound arg (Some parameter));
+                              apply result rest
+                          | _ ->
+                              List.iter (fun arg -> ignore (scan bound arg None)) args;
+                              None
+                        )
+                    in
+                    apply kind args
+                | None ->
+                    List.iter (fun arg -> ignore (scan bound arg None)) args;
+                    None
+              )
           )
       )
     | C.T_forall (qvars, body) -> (
@@ -597,13 +741,17 @@ let close_signature ~env ~scope ~span (typ : C.typ) : Types.t =
         List.iter (scan_constraint bound) constraints;
         ignore (scan bound body (Some KConstraint))
     | C.C_row_fields (predicate, row) ->
-        ignore (scan bound predicate (Some KConstraint));
+        ignore (scan bound predicate (Some (KArrow (KType, KConstraint))));
         ignore (scan bound row (Some KRow))
   in
-  ignore (scan bound0 typ (Some KType));
+  List.iter (fun (typ, expected) -> ignore (scan bound0 typ expected)) roots;
+  List.iter (scan_constraint bound0) constraint_roots;
   let names = List.rev !order in
+  List.map (fun name -> Types.fresh_binder ~name (Hashtbl.find variables name)) names
+
+let close_signature ~env ~scope ~span (typ : C.typ) : Types.t =
   let binders =
-    List.map (fun name -> Types.fresh_binder ~name (Hashtbl.find variables name)) names
+    infer_free_binders ~env ~span ~scope ~roots:[ (typ, Some KType) ] ~constraint_roots:[]
   in
   let free_scope = List.map (fun b -> (b.binder_name, TBound b)) binders in
   let resolved =
@@ -614,6 +762,23 @@ let close_signature ~env ~scope ~span (typ : C.typ) : Types.t =
   match binders @ explicit with [] -> body | all -> TForall (all, body)
 
 let signature ?(scope = []) env typ = close_signature ~env ~scope ~span:typ.C.span typ
+
+(** Resolve an instance head together with its premises, inferring the instance's free
+    parameters from both jointly. The result is [binders, premises, head] with the head
+    constrained to kind [Constraint]. *)
+let instance_signature env ~span (head : C.typ) (premises : C.constraint_ list) :
+    Types.binder list * Types.constraint_ list * Types.t =
+  let binders =
+    infer_free_binders ~env ~span ~scope:[]
+      ~roots:[ (head, Some KConstraint) ]
+      ~constraint_roots:premises
+  in
+  let scope = List.map (fun b -> (b.binder_name, TBound b)) binders in
+  let head =
+    resolve_internal ~env ~scope ~active:[] ~depth:0 ~expected:KConstraint head
+  in
+  let premises = List.map (resolve_constraint ~env ~scope ~active:[] ~depth:0) premises in
+  (binders, premises, head)
 
 (* ------------------------------------------------------------------ *)
 (* GADT restricted parameters (syntactic positivity input)             *)
@@ -677,6 +842,13 @@ let rec peel_arrow_result (t : C.typ) =
 
 let gadt_restricted (def : C.type_def) (params : param list) : bool array =
   let restricted = Array.make (List.length params) false in
+  let restrict_occurrences bound typ =
+    List.iteri
+      (fun index (param : param) ->
+        if occurs_free_name bound param.p_name typ then restricted.(index) <- true
+      )
+      params
+  in
   ( match def.type_rhs with
   | C.Record _ -> ()
   | C.Sum constructors ->
@@ -699,30 +871,58 @@ let gadt_restricted (def : C.type_def) (params : param list) : bool array =
               in
               if not head_matches then
                 Array.fill restricted 0 (Array.length restricted) true
-              else
+              else begin
+                (* Every result index must be the corresponding declared parameter
+                   itself. A non-identity index restricts that parameter, and every
+                   declared parameter occurring inside that index. *)
                 List.iteri
-                  (fun index (param : param) ->
+                  (fun position arg ->
                     let identity =
-                      index < List.length args
+                      position < List.length params
                       &&
-                      match (List.nth args index).C.node with
-                      | C.T_var n ->
-                          String.equal (sym n) param.p_name
-                          && not (SSet.mem param.p_name bound)
+                      match arg.C.node with
+                      | C.T_var name ->
+                          let name = sym name in
+                          String.equal name (List.nth params position).p_name
+                          && not (SSet.mem name bound)
                       | _ -> false
                     in
-                    let elsewhere =
-                      List.mapi (fun position arg -> (position, arg)) args
-                      |> List.exists (fun (position, arg) ->
-                          position <> index && occurs_free_name bound param.p_name arg
-                      )
-                      || List.exists
-                           (occurs_free_constraint bound param.p_name)
-                           constraints
-                    in
-                    if (not identity) || elsewhere then restricted.(index) <- true
+                    if not identity then begin
+                      if position < List.length params then restricted.(position) <- true;
+                      restrict_occurrences bound arg
+                    end
                   )
-                  params
+                  args;
+                (* Parameters missing from a short result tuple are non-identity. *)
+                List.iteri
+                  (fun index (_ : param) ->
+                    if index >= List.length args then restricted.(index) <- true
+                  )
+                  params;
+                (* A parameter repeated across several result indices is non-linear,
+                   even when each individual occurrence is syntactically identity. *)
+                List.iteri
+                  (fun index (param : param) ->
+                    List.iteri
+                      (fun position arg ->
+                        if position <> index && occurs_free_name bound param.p_name arg
+                        then restricted.(index) <- true
+                      )
+                      args
+                  )
+                  params;
+                (* Constructor constraints force every parameter they mention. *)
+                List.iter
+                  (fun constraint_ ->
+                    List.iteri
+                      (fun index (param : param) ->
+                        if occurs_free_constraint bound param.p_name constraint_ then
+                          restricted.(index) <- true
+                      )
+                      params
+                  )
+                  constraints
+              end
         )
         constructors
   );
@@ -762,29 +962,80 @@ let compose_signs context variance =
   else if context.neg then flip_signs inner
   else no_signs
 
-let rec occurrences target context (t : Types.t) : signs =
-  match t with
-  | TVar _ -> no_signs
-  | TBound binder -> if binder.binder_id = target then context else no_signs
-  | TSkolem (binder, _) -> if binder.binder_id = target then context else no_signs
-  | TCon _ -> no_signs
-  | TApp _ -> application_occurrences target context t
+type occurrence = { signs : signs; nominal : bool }
+
+let no_occurrence = { signs = no_signs; nominal = false }
+
+let join_occurrence left right =
+  { signs = join left.signs right.signs; nominal = left.nominal || right.nominal }
+
+let rec mentions_target target (t : Types.t) =
+  match Types.repr t with
+  | TVar _ | TCon _ | TRow_empty -> false
+  | TBound binder | TSkolem (binder, _) -> binder.binder_id = target
+  | TApp (head, argument) | TArrow (head, argument) ->
+      mentions_target target head || mentions_target target argument
+  | TTuple items -> List.exists (mentions_target target) items
+  | TForall (_, body) -> mentions_target target body
+  | TQual (constraints, body) ->
+      List.exists (mentions_constraint_target target) constraints
+      || mentions_target target body
+  | TRow_extend (_, field, tail) ->
+      mentions_target target field || mentions_target target tail
+
+and mentions_constraint_target target (constraint_ : Types.constraint_) =
+  match constraint_ with
+  | CPred predicate -> mentions_target target predicate
+  | CLacks (row, members) ->
+      mentions_target target row || List.exists (mentions_target target) members
+  | CForall (_, premises, head) ->
+      List.exists (mentions_constraint_target target) premises
+      || mentions_target target head
+  | CRowFields (head, row) -> mentions_target target head || mentions_target target row
+
+let forced_occurrence = { signs = both; nominal = true }
+
+let rec occurrences target pol rol (t : Types.t) : occurrence =
+  match Types.repr t with
+  | TVar _ -> no_occurrence
+  | TBound binder ->
+      if binder.binder_id = target then
+        { signs = pol; nominal = (match rol with Types.Nominal -> true | _ -> false) }
+      else no_occurrence
+  | TSkolem (binder, _) ->
+      if binder.binder_id = target then
+        { signs = pol; nominal = (match rol with Types.Nominal -> true | _ -> false) }
+      else no_occurrence
+  | TCon _ -> no_occurrence
+  | TApp _ -> application_occurrences target pol rol t
   | TArrow (argument, result) ->
-      join
-        (occurrences target (flip_signs context) argument)
-        (occurrences target context result)
+      join_occurrence
+        (occurrences target (flip_signs pol) rol argument)
+        (occurrences target pol rol result)
   | TTuple items ->
       List.fold_left
-        (fun acc item -> join acc (occurrences target context item))
-        no_signs items
-  | TForall (_, body) -> occurrences target context body
-  | TRow_empty -> no_signs
+        (fun acc item -> join_occurrence acc (occurrences target pol rol item))
+        no_occurrence items
+  | TForall (_, body) -> occurrences target pol rol body
+  | TQual (constraints, body) ->
+      let from_constraints =
+        List.fold_left
+          (fun acc constraint_ ->
+            if mentions_constraint_target target constraint_ then
+              join_occurrence acc forced_occurrence
+            else acc
+          )
+          no_occurrence constraints
+      in
+      join_occurrence from_constraints (occurrences target pol rol body)
+  | TRow_empty -> no_occurrence
   | TRow_extend (_, field, tail) ->
-      join (occurrences target context field) (occurrences target context tail)
+      join_occurrence (occurrences target pol rol field) (occurrences target pol rol tail)
 
-and application_occurrences target context (t : Types.t) : signs =
+and application_occurrences target pol rol (t : Types.t) : occurrence =
   let head, args = flatten_t_app t in
-  match head with
+  let args = List.mapi (fun index arg -> (index, arg)) args in
+  match Types.repr head with
   | TCon info ->
       List.fold_left
         (fun acc (index, arg) ->
@@ -793,25 +1044,45 @@ and application_occurrences target context (t : Types.t) : signs =
             | Some variance -> variance
             | None -> Invariant
           in
-          join acc (occurrences target (compose_signs context variance) arg)
+          let argument_role =
+            match List.nth_opt info.roles index with
+            | Some role -> role
+            | None -> Types.Nominal
+          in
+          let inner_pol = compose_signs pol variance in
+          let inner_rol = join_role rol argument_role in
+          join_occurrence acc (occurrences target inner_pol inner_rol arg)
         )
-        no_signs
-        (List.mapi (fun index arg -> (index, arg)) args)
+        no_occurrence args
   | TBound binder ->
-      let head_signs = if binder.binder_id = target then context else no_signs in
+      let head_occurrence =
+        if binder.binder_id = target then
+          { signs = pol; nominal = (match rol with Types.Nominal -> true | _ -> false) }
+        else no_occurrence
+      in
       List.fold_left
-        (fun acc arg -> join acc (occurrences target both arg))
-        head_signs args
+        (fun acc (_, arg) ->
+          join_occurrence acc (occurrences target both Types.Nominal arg)
+        )
+        head_occurrence args
   | TSkolem (binder, _) ->
-      let head_signs = if binder.binder_id = target then context else no_signs in
+      let head_occurrence =
+        if binder.binder_id = target then
+          { signs = pol; nominal = (match rol with Types.Nominal -> true | _ -> false) }
+        else no_occurrence
+      in
       List.fold_left
-        (fun acc arg -> join acc (occurrences target both arg))
-        head_signs args
+        (fun acc (_, arg) ->
+          join_occurrence acc (occurrences target both Types.Nominal arg)
+        )
+        head_occurrence args
   | _ ->
-      let head_signs = occurrences target context head in
+      let head_occurrence = occurrences target pol rol head in
       List.fold_left
-        (fun acc arg -> join acc (occurrences target both arg))
-        head_signs args
+        (fun acc (_, arg) ->
+          join_occurrence acc (occurrences target both Types.Nominal arg)
+        )
+        head_occurrence args
 
 let replace_nth xs index value =
   List.mapi (fun i current -> if i = index then value else current) xs
@@ -830,6 +1101,7 @@ type nominal_state = {
   mutable ns_ctors : (string * constructor) list;
   mutable ns_fields : (string * Types.t) list;
   mutable ns_variance_types : Types.t list;
+  mutable ns_newtype_rhs : (Types.binder list * Types.t) option;
 }
 
 type alias_state = {
@@ -843,7 +1115,8 @@ type alias_state = {
 
 type entry_state = Nominal_state of nominal_state | Alias_state of alias_state
 
-let entry_of_state = function
+let entry_of_state (state : entry_state) : type_entry =
+  match state with
   | Nominal_state state ->
       Nominal
         {
@@ -851,6 +1124,9 @@ let entry_of_state = function
           layout = state.ns_layout;
           constructors = state.ns_ctors;
           fields = state.ns_fields;
+          parameters = param_binders state.ns_params;
+          export_variances = List.map export_variance_of_param state.ns_params;
+          newtype_rhs = state.ns_newtype_rhs;
         }
   | Alias_state state ->
       let params = param_binders state.as_params in
@@ -978,8 +1254,8 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
       | C.D_type (visibility, def) ->
           check_reserved decl.C.span (sym def.type_name);
           let params =
-            make_params ~lookup_kind ~builtin:false ~relaxed:false ~allow_constraint:false
-              decl.C.span def.type_params
+            make_params ~lookup_kind ~relaxed:false ~allow_constraint:false decl.C.span
+              def.type_params
           in
           let restricted = gadt_restricted def params in
           let variances =
@@ -992,11 +1268,13 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
           in
           let roles =
             List.mapi
-              (fun index param -> if restricted.(index) then C.Nominal else param.p_role)
+              (fun index param ->
+                if restricted.(index) then Types.Nominal else role_of_param param
+              )
               params
           in
           let info =
-            Types.make_con ~name:(sym def.type_name)
+            Types.make_con ~origin_module:module_name ~visibility ~name:(sym def.type_name)
               ~kind:(fold_param_kinds params KType)
               ~variances ~roles
           in
@@ -1011,6 +1289,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_ctors = [];
               ns_fields = [];
               ns_variance_types = [];
+              ns_newtype_rhs = None;
             }
           in
           add_type (sym def.type_name) visibility (Nominal_state state);
@@ -1018,13 +1297,14 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
       | C.D_newtype (visibility, def) ->
           check_reserved decl.C.span (sym def.newtype_name);
           let params =
-            make_params ~lookup_kind ~builtin:false ~relaxed:false ~allow_constraint:false
-              decl.C.span def.newtype_params
+            make_params ~lookup_kind ~relaxed:false ~allow_constraint:false decl.C.span
+              def.newtype_params
           in
           let variances = List.map (initial_variance ~builtin:false) params in
-          let roles = List.map (fun param -> param.p_role) params in
+          let roles = List.map role_of_param params in
           let info =
-            Types.make_con ~name:(sym def.newtype_name)
+            Types.make_con ~origin_module:module_name ~visibility
+              ~name:(sym def.newtype_name)
               ~kind:(fold_param_kinds params KType)
               ~variances ~roles
           in
@@ -1039,6 +1319,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_ctors = [];
               ns_fields = [];
               ns_variance_types = [];
+              ns_newtype_rhs = None;
             }
           in
           add_type (sym def.newtype_name) visibility (Nominal_state state);
@@ -1051,8 +1332,8 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
                type/newtype declarations have a representation boundary"
           end;
           let params =
-            make_params ~lookup_kind ~builtin:false ~relaxed:false ~allow_constraint:false
-              decl.C.span params
+            make_params ~lookup_kind ~relaxed:false ~allow_constraint:false decl.C.span
+              params
           in
           let state =
             {
@@ -1070,13 +1351,13 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
       | C.D_trait (visibility, supers, name, params, _fundeps, members) ->
           check_reserved decl.C.span (sym name);
           let params =
-            make_params ~lookup_kind ~builtin:false ~relaxed:false ~allow_constraint:false
-              decl.C.span params
+            make_params ~lookup_kind ~relaxed:false ~allow_constraint:false decl.C.span
+              params
           in
-          let variances = List.map (initial_variance ~builtin:false) params in
-          let roles = List.map (fun param -> param.p_role) params in
+          let variances = List.map (fun _ -> Invariant) params in
+          let roles = List.map (fun _ -> Types.Nominal) params in
           let info =
-            Types.make_con ~name:(sym name)
+            Types.make_con ~origin_module:module_name ~visibility ~name:(sym name)
               ~kind:(fold_param_kinds params KConstraint)
               ~variances ~roles
           in
@@ -1091,6 +1372,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_ctors = [];
               ns_fields = [];
               ns_variance_types = [];
+              ns_newtype_rhs = None;
             }
           in
           add_type (sym name) visibility (Nominal_state state);
@@ -1098,18 +1380,18 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
             !trait_pending @ [ (state, params, supers, members, decl.C.span) ]
       | C.D_builtin (visibility, C.B_type (name, params, result_kind, _)) ->
           let params =
-            make_params ~lookup_kind ~builtin:true ~relaxed:true ~allow_constraint:true
-              decl.C.span params
+            make_params ~lookup_kind ~relaxed:true ~allow_constraint:true decl.C.span
+              params
           in
           let result_kind =
             convert_kind ~lookup_kind ~relaxed:true decl.C.span result_kind
           in
           let info =
-            Types.make_con ~name:(sym name)
+            Types.make_con ~origin_module:module_name ~visibility ~name:(sym name)
               ~kind:(fold_param_kinds params result_kind)
               ~variances:
                 (List.map (fun param -> initial_variance ~builtin:true param) params)
-              ~roles:(List.map (fun param -> param.p_role) params)
+              ~roles:(builtin_type_roles (sym name) params)
           in
           let state =
             {
@@ -1122,20 +1404,20 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_ctors = [];
               ns_fields = [];
               ns_variance_types = [];
+              ns_newtype_rhs = None;
             }
           in
           add_type (sym name) visibility (Nominal_state state)
       | C.D_builtin (visibility, C.B_trait (name, params)) ->
           let params =
-            make_params ~lookup_kind ~builtin:true ~relaxed:true ~allow_constraint:true
-              decl.C.span params
+            make_params ~lookup_kind ~relaxed:true ~allow_constraint:true decl.C.span
+              params
           in
           let info =
-            Types.make_con ~name:(sym name)
+            Types.make_con ~origin_module:module_name ~visibility ~name:(sym name)
               ~kind:(fold_param_kinds params KConstraint)
-              ~variances:
-                (List.map (fun param -> initial_variance ~builtin:true param) params)
-              ~roles:(List.map (fun param -> param.p_role) params)
+              ~variances:(List.map (fun _ -> Invariant) params)
+              ~roles:(List.map (fun _ -> Types.Nominal) params)
           in
           let state =
             {
@@ -1148,6 +1430,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_ctors = [];
               ns_fields = [];
               ns_variance_types = [];
+              ns_newtype_rhs = None;
             }
           in
           add_type (sym name) visibility (Nominal_state state)
@@ -1170,10 +1453,10 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
             (fun (constructor, argument_kinds) ->
               check_reserved decl.C.span constructor;
               let info =
-                Types.make_con ~name:constructor
+                Types.make_con ~origin_module:module_name ~visibility ~name:constructor
                   ~kind:(fold_arrows argument_kinds state.ks_kind)
                   ~variances:(List.map (fun _ -> Invariant) argument_kinds)
-                  ~roles:(List.map (fun _ -> C.Nominal) argument_kinds)
+                  ~roles:(List.map (fun _ -> Types.Nominal) argument_kinds)
               in
               let entry_state =
                 Nominal_state
@@ -1187,6 +1470,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
                     ns_ctors = [];
                     ns_fields = [];
                     ns_variance_types = [];
+                    ns_newtype_rhs = None;
                   }
               in
               add_type constructor visibility entry_state
@@ -1409,7 +1693,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
                         resolve_internal ~env ~scope ~active:[] ~depth:0 ~expected:KType
                           signature
                       in
-                      let explicit, body = split_leading_forall resolved in
+                      let explicit, conditions, body = Types.peel resolved in
                       let arguments, result = split_arrows body in
                       variance_types := List.rev_append arguments !variance_types;
                       let head, result_arguments = flatten_t_app result in
@@ -1429,6 +1713,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
                           (List.length state.ns_params)
                       end;
                       let binders = param_binders state.ns_params @ explicit in
+                      let body = Types.qualify conditions body in
                       let scheme =
                         match binders with [] -> body | _ -> TForall (binders, body)
                       in
@@ -1452,7 +1737,8 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
         state.ns_ctors <-
           [ (constructor, { scheme; owner = state.ns_info; gadt = false }) ];
         state.ns_fields <- [];
-        state.ns_variance_types <- [ payload ]
+        state.ns_variance_types <- [ payload ];
+        state.ns_newtype_rhs <- Some (param_binders state.ns_params, payload)
   in
   let nominal_by_name :
       ( string,
@@ -1552,6 +1838,15 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
         resolved_dependencies_of_type (resolved_dependencies_of_type acc argument) result
     | TTuple items -> List.fold_left resolved_dependencies_of_type acc items
     | TForall (_, body) -> resolved_dependencies_of_type acc body
+    | TQual (constraints, body) ->
+        let acc = ref acc in
+        List.iter
+          (Types.iter_constraint_types (fun typ ->
+               acc := resolved_dependencies_of_type !acc typ
+           )
+          )
+          constraints;
+        resolved_dependencies_of_type !acc body
     | TRow_extend (_, field, tail) ->
         resolved_dependencies_of_type (resolved_dependencies_of_type acc field) tail
     | TVar _ | TBound _ | TSkolem _ | TRow_empty -> acc
@@ -1562,17 +1857,83 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
       (List.fold_left resolved_dependencies_of_type [] state.ns_variance_types)
   in
   let resolved_nominal_groups = Scc.groups resolved_nominal_dependencies nominal_names in
-  (* Variance metadata is proved SCC by SCC: dependencies are fully proved
-     before their users, and inside a mutually recursive group every member
-     starts at the bivariant bottom.  Declared covariance is only a hypothesis
-     during the local fixed point, never trusted from an unproved declaration
-     in another group; the whole group must converge before its variances are
-     visible downstream. *)
-  let compute_occurrences state index =
+  (* Reject unguarded newtype recursion.  A newtype occurrence is guarded only
+     below a concrete data/function constructor; bare applications of type
+     variables do not guard. *)
+  let newtypes_by_stamp : (int, nominal_state) Hashtbl.t = Hashtbl.create 8 in
+  let newtype_names = ref [] in
+  List.iter
+    (fun (state, _) ->
+      if state.ns_layout = Newtype && state.ns_newtype_rhs <> None then begin
+        Hashtbl.replace newtypes_by_stamp state.ns_info.stamp state;
+        newtype_names := state.ns_name :: !newtype_names
+      end
+    )
+    !nominal_pending;
+  let newtype_names = List.sort_uniq String.compare !newtype_names in
+  let unguarded_dependencies name =
+    let state, _ = Hashtbl.find nominal_by_name name in
+    match state.ns_newtype_rhs with
+    | None -> []
+    | Some (_, payload) ->
+        let edges = ref [] in
+        let rec visit (t : Types.t) =
+          match Types.repr t with
+          | TCon info -> (
+              match Hashtbl.find_opt newtypes_by_stamp info.stamp with
+              | Some target -> edges := target.ns_name :: !edges
+              | None -> ()
+            )
+          | TApp _ -> (
+              let head, args = flatten_t_app t in
+              ( match Types.repr head with
+              | TCon info -> (
+                  match Hashtbl.find_opt newtypes_by_stamp info.stamp with
+                  | Some target -> edges := target.ns_name :: !edges
+                  | None -> ()
+                )
+              | _ -> ()
+              );
+              (* Concrete constructor heads guard the whole application;
+                 variable heads do not, so their arguments stay uninterrupted. *)
+              match Types.repr head with
+              | TCon info when not (Hashtbl.mem newtypes_by_stamp info.stamp) -> ()
+              | _ -> List.iter visit args
+            )
+          | TForall (_, body) -> visit body
+          | TQual (_, body) -> visit body
+          | TVar _ | TBound _ | TSkolem _ | TArrow _ | TTuple _ | TRow_empty
+          | TRow_extend _ ->
+              ()
+        in
+        visit payload;
+        List.sort_uniq String.compare !edges
+  in
+  let colours = Hashtbl.create 8 in
+  let rec check_acyclic path name =
+    match Hashtbl.find_opt colours name with
+    | Some 1 ->
+        let state, _ = Hashtbl.find nominal_by_name name in
+        let cycle = String.concat " -> " (List.rev (name :: path)) in
+        error state.ns_span
+          "newtype '%s' has an unguarded recursive occurrence (cycle: %s)" name cycle
+    | Some 2 -> ()
+    | _ ->
+        Hashtbl.replace colours name 1;
+        List.iter (check_acyclic (name :: path)) (unguarded_dependencies name);
+        Hashtbl.replace colours name 2
+  in
+  List.iter (check_acyclic []) newtype_names;
+  (* Variance and role metadata are proved jointly, SCC by SCC: dependencies are
+     fully proved before their users, and inside a mutually recursive group every
+     member starts at the corresponding bottom. *)
+  let compute_occurrence state index =
     let target = (List.nth state.ns_params index).p_binder.binder_id in
     List.fold_left
-      (fun acc field -> join acc (occurrences target positive field))
-      no_signs state.ns_variance_types
+      (fun acc field ->
+        join_occurrence acc (occurrences target positive Types.Representational field)
+      )
+      no_occurrence state.ns_variance_types
   in
   List.iter
     (fun group ->
@@ -1583,14 +1944,21 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
         (fun state ->
           List.iteri
             (fun index (param : param) ->
-              let initial =
+              let variance =
                 if state.ns_restricted.(index) then Invariant
                 else
                   match param.p_decl with
                   | C.Invariant -> Invariant
-                  | C.Covariant | C.Contravariant | C.Infer -> Bivariant
+                  | C.Covariant -> Covariant
+                  | C.Contravariant -> Contravariant
+                  | C.Infer -> Bivariant
               in
-              state.ns_info.variances <- replace_nth state.ns_info.variances index initial;
+              let role =
+                if state.ns_restricted.(index) then Types.Nominal else role_of_param param
+              in
+              state.ns_info.variances <-
+                replace_nth state.ns_info.variances index variance;
+              state.ns_info.roles <- replace_nth state.ns_info.roles index role;
               if state.ns_restricted.(index) then
                 match param.p_decl with
                 | C.Covariant | C.Contravariant ->
@@ -1613,89 +1981,72 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
           (fun state ->
             List.iteri
               (fun index (param : param) ->
-                if state.ns_restricted.(index) then ()
-                else if param.p_derive then begin
-                  let found = compute_occurrences state index in
-                  let old = List.nth state.ns_info.variances index in
-                  let desired = signs_variance (join (variance_signs old) found) in
-                  if desired <> old then begin
-                    state.ns_info.variances <-
-                      replace_nth state.ns_info.variances index desired;
-                    changed := true
-                  end
+                let found = compute_occurrence state index in
+                let old_variance = List.nth state.ns_info.variances index in
+                let desired_variance =
+                  if state.ns_restricted.(index) then Invariant
+                  else
+                    match param.p_decl with
+                    | C.Invariant -> Invariant
+                    | C.Covariant ->
+                        if found.signs.neg then begin
+                          error state.ns_span
+                            "type parameter '%s' of '%s' is declared covariant but \
+                             occurs in a contravariant position"
+                            param.p_name state.ns_name
+                        end;
+                        Covariant
+                    | C.Contravariant ->
+                        if found.signs.pos then begin
+                          error state.ns_span
+                            "type parameter '%s' of '%s' is declared contravariant but \
+                             occurs in a covariant position"
+                            param.p_name state.ns_name
+                        end;
+                        Contravariant
+                    | C.Infer ->
+                        signs_variance (join (variance_signs old_variance) found.signs)
+                in
+                if desired_variance <> old_variance then begin
+                  state.ns_info.variances <-
+                    replace_nth state.ns_info.variances index desired_variance;
+                  changed := true
+                end;
+                let old_role = List.nth state.ns_info.roles index in
+                let desired_role =
+                  if found.nominal then join_role old_role Types.Nominal
+                  else if state.ns_restricted.(index) then Types.Nominal
+                  else old_role
+                in
+                if desired_role <> old_role then begin
+                  state.ns_info.roles <-
+                    replace_nth state.ns_info.roles index desired_role;
+                  changed := true
                 end
-                else
-                  match param.p_decl with
-                  | C.Invariant | C.Infer -> ()
-                  | C.Covariant ->
-                      let found = compute_occurrences state index in
-                      if found.neg then begin
-                        error state.ns_span
-                          "type parameter '%s' of '%s' is declared covariant but occurs \
-                           in a contravariant position"
-                          param.p_name state.ns_name
-                      end;
-                      if List.nth state.ns_info.variances index <> Covariant then begin
-                        state.ns_info.variances <-
-                          replace_nth state.ns_info.variances index Covariant;
-                        changed := true
-                      end
-                  | C.Contravariant ->
-                      let found = compute_occurrences state index in
-                      if found.pos then begin
-                        error state.ns_span
-                          "type parameter '%s' of '%s' is declared contravariant but \
-                           occurs in a covariant position"
-                          param.p_name state.ns_name
-                      end;
-                      if List.nth state.ns_info.variances index <> Contravariant then begin
-                        state.ns_info.variances <-
-                          replace_nth state.ns_info.variances index Contravariant;
-                        changed := true
-                      end
               )
               state.ns_params
           )
           members
       done;
-      ( if !changed then
-          match members with
-          | state :: _ ->
-              error state.ns_span
-                "variance inference did not converge for the recursive declaration group \
-                 of '%s'"
-                state.ns_name
-          | [] -> ()
-      );
-      List.iter
-        (fun state ->
-          List.iteri
-            (fun index (param : param) ->
-              if not state.ns_restricted.(index) then
-                let found = compute_occurrences state index in
-                match param.p_decl with
-                | C.Covariant when found.neg ->
-                    error state.ns_span
-                      "type parameter '%s' of '%s' is declared covariant but occurs in a \
-                       contravariant position"
-                      param.p_name state.ns_name
-                | C.Contravariant when found.pos ->
-                    error state.ns_span
-                      "type parameter '%s' of '%s' is declared contravariant but occurs \
-                       in a covariant position"
-                      param.p_name state.ns_name
-                | C.Infer | C.Invariant | C.Covariant | C.Contravariant -> ()
-            )
-            state.ns_params
-        )
-        members
+      if !changed then
+        match members with
+        | state :: _ ->
+            error state.ns_span
+              "variance and role inference did not converge for the recursive \
+               declaration group of '%s'"
+              state.ns_name
+        | [] -> ()
     )
     resolved_nominal_groups;
   (* Trait declarations: superclass and member signatures. *)
   List.iter
     (fun (_state, params, supers, members, span) ->
       let scope = params_scope params in
-      List.iter (check_constraint ~env ~scope ~active:[] ~depth:0) supers;
+      List.iter
+        (fun constraint_ ->
+          ignore (resolve_constraint ~env ~scope ~active:[] ~depth:0 constraint_)
+        )
+        supers;
       List.iter
         (fun (_name, typ, _default) -> ignore (close_signature ~env ~scope ~span typ))
         members

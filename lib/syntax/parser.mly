@@ -466,8 +466,13 @@ fundep:
 ;
 
 fd_vars:
-  | LIDENT { [ $1 ] }
+  | rev_fd_vars { List.rev $1 }
   | LPAREN lident_list RPAREN { $2 }
+;
+
+rev_fd_vars:
+  | LIDENT { [ $1 ] }
+  | rev_fd_vars LIDENT { $2 :: $1 }
 ;
 
 %inline lident_list:

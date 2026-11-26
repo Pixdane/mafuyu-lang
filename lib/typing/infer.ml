@@ -15,6 +15,12 @@ type env = {
   lookup_constructor : string list -> Kind.constructor option;
   lookup_pattern : string list -> pattern_entry option;
   records : Kind.nominal list;
+  lookup_newtype : int -> (Types.binder list * Types.t) option;
+      (** Visible constructor axioms only: a [newtype] stamp maps to its parameters and
+          underlying representation when the constructor is in the current scope. *)
+  validate_signature : Span.t -> Types.t -> unit;
+      (** Driver-provided trait declaration check for resolved annotations and prepared
+          binding signatures. *)
 }
 
 type binding_input = {
@@ -54,10 +60,23 @@ type deferred_item = {
   span : Span.t;
 }
 
+type coercion_goal = {
+  goal_left : Types.t;
+  goal_right : Types.t;
+  goal_assumptions : (Types.t * Types.t) list;
+  goal_equations : (int * Types.t) list ref;
+  goal_span : Span.t;
+}
+(** A wanted [Coercible] pair. Goals are scoped: they remember the local evidence and the
+    GADT branch equations that were active when the value was instantiated, and are solved
+    only after branch-local unification has reached its fixed point. *)
+
 type state = {
   mutable level : int;
   mutable lock : int;
   mutable deferred : deferred_item list;
+  mutable deferred_coercions : coercion_goal list;
+  mutable assumptions : (Types.t * Types.t) list;
 }
 
 type ctx = {
@@ -68,6 +87,7 @@ type ctx = {
   type_scope : (string * Types.t) list;
   equations : (int * Types.t) list ref;
   mono_local : bool;
+  checking_synonym : bool;
 }
 
 let fresh_ty ctx = Types.fresh ~level:ctx.st.level Types.KType
@@ -195,6 +215,157 @@ let nominal_head ctx ty =
 let instantiate ctx ty = Types.instantiate ~level:ctx.st.level ty
 
 (* ------------------------------------------------------------------ *)
+(* Structured constraints and scoped Coercible evidence               *)
+(* ------------------------------------------------------------------ *)
+
+let map_constraint_types = Types.map_constraint_types
+let constraint_exists = Types.exists_constraint_type
+let show_constraint = Types.show_constraint
+let peel_leading = Types.peel
+let qualify = Types.qualify
+
+(** [Coercible a b] predicates are recognised by the Core constructor identity, never by
+    spelling alone (a user module may not shadow the builtin). *)
+let coercible_atom _ctx predicate =
+  let head, arguments = Types.spine predicate in
+  match (Types.repr head, arguments) with
+  | Types.TCon constructor, [ left; right ] when Types.is_core "Coercible" constructor ->
+      Some (left, right)
+  | _ -> None
+
+let coercible_pairs ctx constraints =
+  List.filter_map
+    (fun constraint_ ->
+      match constraint_ with
+      | Types.CPred predicate -> coercible_atom ctx predicate
+      | _ -> None
+    )
+    constraints
+
+let add_coercible_assumptions ctx constraints =
+  List.iter
+    (fun pair -> ctx.st.assumptions <- pair :: ctx.st.assumptions)
+    (coercible_pairs ctx constraints)
+
+(** Local evidence from signatures and GADT constructor patterns is valid only for the
+    current branch or checked body. Goals copy it, so restoring the outer scope cannot
+    invalidate a deferred proof. *)
+let with_assumption_scope ctx f =
+  let saved = ctx.st.assumptions in
+  Fun.protect ~finally:(fun () -> ctx.st.assumptions <- saved) f
+
+(** Normalise a type through the active GADT equations, on every side of a [Coercible]
+    goal. [Coercible.solve] never sees a branch refinement as an opaque skolem. *)
+let rec normalize_equations equations typ =
+  let typ = Types.repr typ in
+  match typ with
+  | Types.TSkolem (binder, _) as rigid -> (
+      match List.assoc_opt binder.Types.binder_id !equations with
+      | Some refined -> normalize_equations equations refined
+      | None -> rigid
+    )
+  | Types.TVar _ | Types.TBound _ | Types.TCon _ | Types.TRow_empty -> typ
+  | Types.TApp (head, argument) ->
+      Types.TApp
+        (normalize_equations equations head, normalize_equations equations argument)
+  | Types.TArrow (domain, codomain) ->
+      Types.TArrow
+        (normalize_equations equations domain, normalize_equations equations codomain)
+  | Types.TTuple elements ->
+      Types.TTuple (List.map (normalize_equations equations) elements)
+  | Types.TForall (binders, body) ->
+      Types.TForall (binders, normalize_equations equations body)
+  | Types.TQual (constraints, body) ->
+      Types.TQual
+        ( List.map (map_constraint_types (normalize_equations equations)) constraints,
+          normalize_equations equations body
+        )
+  | Types.TRow_extend (label, field, rest) ->
+      Types.TRow_extend
+        (label, normalize_equations equations field, normalize_equations equations rest)
+
+let wanted_constraints ctx ~span constraints =
+  List.iter
+    (fun constraint_ ->
+      match constraint_ with
+      | Types.CPred predicate -> (
+          match coercible_atom ctx predicate with
+          | Some (left, right) ->
+              ctx.st.deferred_coercions <-
+                {
+                  goal_left = left;
+                  goal_right = right;
+                  goal_assumptions = ctx.st.assumptions;
+                  goal_equations = ctx.equations;
+                  goal_span = span;
+                }
+                :: ctx.st.deferred_coercions
+          | None ->
+              error span "constraint %s requires the Phase 2b solver"
+                (show_constraint constraint_)
+        )
+      | _ ->
+          error span "constraint %s requires the Phase 2b solver"
+            (show_constraint constraint_)
+    )
+    constraints
+
+(** Instantiate a scheme for a use site. Unlike {!Types.instantiate}, this also peels
+    qualifications interleaved with quantifiers: the quantified variables are freshly
+    instantiated and every wanted constraint is enqueued as a scoped proof obligation. *)
+let instantiate_use ctx ~span typ =
+  let binders, constraints, body = peel_leading typ in
+  let mapping =
+    List.map
+      (fun binder ->
+        (binder.Types.binder_id, Types.fresh ~level:ctx.st.level binder.Types.binder_kind)
+      )
+      binders
+  in
+  let body = if mapping = [] then body else Types.subst mapping body in
+  let constraints = List.map (Types.subst_constraint mapping) constraints in
+  wanted_constraints ctx ~span constraints;
+  body
+
+(** Free metavariables that occur inside constraints: an expansive binding may not
+    generalise them, because the proof obligation would silently become a scheme promise.
+*)
+let constraint_metas typ =
+  let seen = Hashtbl.create 8 in
+  let found = ref [] in
+  let add typ =
+    List.iter
+      (fun (tvar : Types.tvar) ->
+        if not (Hashtbl.mem seen tvar.Types.id) then begin
+          Hashtbl.add seen tvar.Types.id ();
+          found := tvar :: !found
+        end
+      )
+      (Types.free_vars typ)
+  in
+  let rec go typ =
+    match Types.repr typ with
+    | Types.TQual (constraints, body) ->
+        List.iter (Types.iter_constraint_types add) constraints;
+        go body
+    | Types.TForall (_, body) -> go body
+    | Types.TApp (head, argument) ->
+        go head;
+        go argument
+    | Types.TArrow (domain, codomain) ->
+        go domain;
+        go codomain
+    | Types.TTuple elements -> List.iter go elements
+    | Types.TRow_extend (_, field, rest) ->
+        go field;
+        go rest
+    | Types.TVar _ | Types.TBound _ | Types.TSkolem _ | Types.TCon _ | Types.TRow_empty ->
+        ()
+  in
+  go typ;
+  List.rev !found
+
+(* ------------------------------------------------------------------ *)
 (* Variance and value restriction                                      *)
 (* ------------------------------------------------------------------ *)
 
@@ -235,6 +406,10 @@ let occurs_bad ~matches ty =
     | Types.TArrow (domain, codomain) -> go (flip polarity) domain || go polarity codomain
     | Types.TTuple elements -> List.exists (go polarity) elements
     | Types.TForall (_, body) -> go Neutral body
+    | Types.TQual (constraints, body) ->
+        (* A variable mentioned by a constraint is not safely generalisable at all: the
+           constraint would silently be dropped or left ambiguous. *)
+        List.exists (constraint_exists (go Neutral)) constraints || go polarity body
     | Types.TRow_extend (_, field, rest) -> go polarity field || go polarity rest
   in
   go Positive ty
@@ -269,6 +444,11 @@ let rec subst_vars mapping ty =
       Types.TArrow (subst_vars mapping domain, subst_vars mapping codomain)
   | Types.TTuple elements -> Types.TTuple (List.map (subst_vars mapping) elements)
   | Types.TForall (binders, body) -> Types.TForall (binders, subst_vars mapping body)
+  | Types.TQual (constraints, body) ->
+      Types.TQual
+        ( List.map (map_constraint_types (subst_vars mapping)) constraints,
+          subst_vars mapping body
+        )
   | Types.TRow_extend (label, field, rest) ->
       Types.TRow_extend (label, subst_vars mapping field, subst_vars mapping rest)
 
@@ -286,6 +466,11 @@ let rec rename_skolems mapping ty =
       Types.TArrow (rename_skolems mapping domain, rename_skolems mapping codomain)
   | Types.TTuple elements -> Types.TTuple (List.map (rename_skolems mapping) elements)
   | Types.TForall (binders, body) -> Types.TForall (binders, rename_skolems mapping body)
+  | Types.TQual (constraints, body) ->
+      Types.TQual
+        ( List.map (map_constraint_types (rename_skolems mapping)) constraints,
+          rename_skolems mapping body
+        )
   | Types.TRow_extend (label, field, rest) ->
       Types.TRow_extend (label, rename_skolems mapping field, rename_skolems mapping rest)
 
@@ -299,6 +484,9 @@ let rec occurs_skolem binder_id ty =
       occurs_skolem binder_id domain || occurs_skolem binder_id codomain
   | Types.TTuple elements -> List.exists (occurs_skolem binder_id) elements
   | Types.TForall (_, body) -> occurs_skolem binder_id body
+  | Types.TQual (constraints, body) ->
+      List.exists (constraint_exists (occurs_skolem binder_id)) constraints
+      || occurs_skolem binder_id body
   | Types.TRow_extend (_, field, rest) ->
       occurs_skolem binder_id field || occurs_skolem binder_id rest
 
@@ -314,6 +502,9 @@ let rec has_skolem_from from_level ty =
       has_skolem_from from_level domain || has_skolem_from from_level codomain
   | Types.TTuple elements -> List.exists (has_skolem_from from_level) elements
   | Types.TForall (_, body) -> has_skolem_from from_level body
+  | Types.TQual (constraints, body) ->
+      List.exists (constraint_exists (has_skolem_from from_level)) constraints
+      || has_skolem_from from_level body
   | Types.TRow_extend (_, field, rest) ->
       has_skolem_from from_level field || has_skolem_from from_level rest
 
@@ -365,25 +556,40 @@ let mono_type ~level ~protected ty =
     (Types.free_vars ty);
   ty
 
-(* Deferred implications may still constrain these cells. Do not close them
-   over a local scheme or lower them below the lock that will retry them. *)
-let protected_metas = function
-  | [] -> fun _ -> false
-  | items ->
-      let ids = Hashtbl.create 8 in
-      let protect typ =
-        List.iter
-          (fun (v : Types.tvar) -> Hashtbl.replace ids v.id ())
-          (Types.free_vars typ)
-      in
+(* Deferred implications and wanted coercions may still constrain these cells. Do not
+   close them over a local scheme or lower them below the lock that will retry them. *)
+let protected_metas (st : state) =
+  let ids = Hashtbl.create 16 in
+  let protect typ =
+    List.iter (fun (v : Types.tvar) -> Hashtbl.replace ids v.id ()) (Types.free_vars typ)
+  in
+  List.iter
+    (fun (item : deferred_item) ->
+      protect item.left;
+      protect item.right;
+      List.iter (fun (_, typ) -> protect typ) !(item.equations)
+    )
+    st.deferred;
+  List.iter
+    (fun (goal : coercion_goal) ->
+      protect goal.goal_left;
+      protect goal.goal_right;
       List.iter
-        (fun (item : deferred_item) ->
-          protect item.left;
-          protect item.right;
-          List.iter (fun (_, typ) -> protect typ) !(item.equations)
+        (fun (left, right) ->
+          protect left;
+          protect right
         )
-        items;
-      Hashtbl.mem ids
+        goal.goal_assumptions;
+      List.iter (fun (_, typ) -> protect typ) !(goal.goal_equations)
+    )
+    st.deferred_coercions;
+  List.iter
+    (fun (left, right) ->
+      protect left;
+      protect right
+    )
+    st.assumptions;
+  Hashtbl.mem ids
 
 (* ------------------------------------------------------------------ *)
 (* Pure syntactic value restriction                                    *)
@@ -552,17 +758,75 @@ let resolve_deferred ctx =
   in
   loop ()
 
+(** Turn a pending goal into a solver call. Both sides and every captured local assumption
+    are normalised through the branch equations first, so a GADT refinement is never
+    treated as an opaque rigid constant. *)
+let solve_coercion_goal ctx (goal : coercion_goal) =
+  let normalize = normalize_equations goal.goal_equations in
+  let env : Coercible.env =
+    {
+      lookup_newtype = ctx.env.lookup_newtype;
+      local_assumptions =
+        List.map
+          (fun (left, right) -> (normalize left, normalize right))
+          goal.goal_assumptions;
+      max_depth = 64;
+    }
+  in
+  Coercible.solve env (normalize goal.goal_left) (normalize goal.goal_right)
+
+(** Discharge every wanted coercion after the enclosing unification has settled. A
+    [Refuted] answer is final; [Blocked] survives a non-final boundary so that an outer
+    expected type can still determine the metavariables. *)
+let resolve_coercions ctx ~final =
+  let goals = List.rev ctx.st.deferred_coercions in
+  ctx.st.deferred_coercions <- [];
+  let blocked =
+    List.filter
+      (fun goal ->
+        match solve_coercion_goal ctx goal with
+        | Coercible.Proved -> false
+        | Coercible.Refuted message ->
+            error goal.goal_span "cannot prove Coercible %s %s: %s"
+              (Types.show goal.goal_left) (Types.show goal.goal_right) message
+        | Coercible.Blocked -> true
+      )
+      goals
+  in
+  ctx.st.deferred_coercions <- List.rev blocked;
+  match (final, blocked) with
+  | false, _ | true, [] -> ()
+  | true, goal :: _ ->
+      error goal.goal_span
+        "cannot resolve Coercible %s %s: an outer metavariable is still undetermined"
+        (Types.show goal.goal_left) (Types.show goal.goal_right)
+
+(** Fixed-point settling: branch equalities may bind the metavariables that had blocked a
+    coercion, so the equalities must be retried before the goals are inspected. *)
+let settle ctx ~final =
+  resolve_deferred ctx;
+  resolve_coercions ctx ~final
+
 (* ------------------------------------------------------------------ *)
 (* Kind / signature resolution                                         *)
 (* ------------------------------------------------------------------ *)
 
-let resolve_type ctx typ =
+let resolve_type_unchecked ctx typ =
   kind_guard (fun () ->
       Kind.resolve ~scope:ctx.type_scope ~expected:Types.KType ctx.env.kinds typ
   )
 
+let resolve_type ctx typ =
+  let resolved = resolve_type_unchecked ctx typ in
+  ctx.env.validate_signature typ.Core_ast.span resolved;
+  resolved
+
 let resolve_signature ctx typ =
-  kind_guard (fun () -> Kind.signature ~scope:ctx.type_scope ctx.env.kinds typ)
+  let resolved =
+    kind_guard (fun () -> Kind.signature ~scope:ctx.type_scope ctx.env.kinds typ)
+  in
+  ctx.env.validate_signature typ.Core_ast.span resolved;
+  resolved
 
 let quantifiers ctx qvars = kind_guard (fun () -> Kind.quantifiers ctx.env.kinds qvars)
 
@@ -666,6 +930,14 @@ let mode_entry_type = function
   | Recursive placeholder -> placeholder
   | Synth -> invalid_arg "non-recursive binding in a recursive group"
 
+(* A qualifier in a binding's return annotation is required before calling
+   the function, not after evaluating its result. Rank-N result quantifiers
+   retain their own position and scope. *)
+let rec binding_arrow parameters result =
+  match Types.repr result with
+  | Types.TQual (constraints, body) -> qualify constraints (binding_arrow parameters body)
+  | _ -> kind_arrow parameters result
+
 let derive_signature ctx (expr : Core_ast.expr) =
   let binders, ctx = implicit_binders ctx expr in
   let rec build (expr : Core_ast.expr) parameters =
@@ -680,7 +952,7 @@ let derive_signature ctx (expr : Core_ast.expr) =
       )
     | Core_ast.E_annot (_, result) ->
         let result = resolve_type ctx result in
-        let body = kind_arrow (List.rev parameters) result in
+        let body = binding_arrow (List.rev parameters) result in
         Some (if binders = [] then body else Types.TForall (binders, body))
     | _ -> None
   in
@@ -732,7 +1004,7 @@ let plan_partial ctx (expr : Core_ast.expr) =
     plan_binders = binders;
     plan_skolems = skolem_map;
     plan_scope = scope;
-    plan_type = kind_arrow parameters result;
+    plan_type = binding_arrow parameters result;
     plan_span = expr.Core_ast.span;
   }
 
@@ -749,14 +1021,26 @@ let prepare_mode ctx ~recursive ~signature ~binding =
         Partial (plan_partial ctx binding.Core_ast.bind_value)
       else infer ()
 
-let mode_scheme ctx ~level ~expansive ~mono value mode =
-  let protected = protected_metas ctx.st.deferred in
+let mode_scheme ctx ~level ~expansive ~mono (value : Typed_ast.expr) mode =
+  let protected = protected_metas ctx.st in
   let close = close_scheme ~level ~expansive ~protected in
   let finish = if mono then mono_type ~level ~protected else close in
+  let check_constraints span typ =
+    if expansive then
+      List.iter
+        (fun (tvar : Types.tvar) ->
+          if tvar.Types.level > level && not (protected tvar.Types.id) then
+            error span
+              "value restriction: a type variable occurs in a constraint of an expansive \
+               expression"
+        )
+        (constraint_metas typ)
+  in
   match mode with
   | Signature scheme -> close scheme
   | Partial plan ->
       let own = rename_skolems plan.plan_skolems plan.plan_type in
+      check_constraints plan.plan_span own;
       if expansive then
         List.iter
           (fun binder ->
@@ -771,8 +1055,12 @@ let mode_scheme ctx ~level ~expansive ~mono value mode =
         if plan.plan_binders = [] then own else Types.TForall (plan.plan_binders, own)
       in
       finish scheme
-  | Recursive typ -> finish typ
-  | Synth -> finish value.Typed_ast.typ
+  | Recursive typ ->
+      check_constraints value.Typed_ast.span typ;
+      finish typ
+  | Synth ->
+      check_constraints value.Typed_ast.span value.Typed_ast.typ;
+      finish value.Typed_ast.typ
 
 let enforce_recursive_binding (binding : Core_ast.binding) =
   match (strip_annotations binding.bind_value).node with
@@ -810,11 +1098,6 @@ let lookup_value ctx span qname =
   | Some scheme -> scheme
   | None -> error span "unbound value '%s'" (qname_string path)
 
-let constructor_quantifiers scheme =
-  match Types.repr scheme with
-  | Types.TForall (binders, body) -> (binders, body)
-  | body -> ([], body)
-
 (* Free indices are distinct bare bound variables in the constructor result.
    Any remaining binders in such a signature are existential in patterns. *)
 let uniform_result_binders body =
@@ -833,33 +1116,38 @@ let uniform_result_binders body =
 let constructor_refines (constructor : Kind.constructor) =
   constructor.Kind.gadt
   &&
-  let binders, body = constructor_quantifiers constructor.Kind.scheme in
+  let binders, constraints, body = peel_leading constructor.Kind.scheme in
+  constraints <> []
+  ||
   match uniform_result_binders body with
   | None -> true
   | Some indices -> List.length indices <> List.length binders
 
-let constructor_pattern_scheme ctx (constructor : Kind.constructor) =
-  if not constructor.Kind.gadt then (instantiate ctx constructor.Kind.scheme, false)
-  else
-    let binders, body = constructor_quantifiers constructor.Kind.scheme in
-    let indices = uniform_result_binders body in
-    let mapping =
-      List.map
-        (fun binder ->
-          let id = binder.Types.binder_id and kind = binder.Types.binder_kind in
-          let ty =
-            match indices with
-            | Some indices when List.mem id indices ->
-                Types.fresh ~level:ctx.st.level kind
-            | _ ->
-                let fresh = Types.fresh_binder ~name:binder.Types.binder_name kind in
-                Types.TSkolem (fresh, ctx.st.level)
-          in
-          (id, ty)
-        )
-        binders
-    in
-    ((if mapping = [] then body else Types.subst mapping body), Option.is_none indices)
+(** Instantiate a constructor for a pattern. Result indices become ordinary metavariables,
+    while existential binders become rigid branch-local skolems; constructor constraints
+    are returned (already instantiated) so the arm can assume them locally. *)
+let constructor_pattern_parts ctx (constructor : Kind.constructor) =
+  let binders, constraints, body = peel_leading constructor.Kind.scheme in
+  let indices = if constructor.Kind.gadt then uniform_result_binders body else None in
+  let mapping =
+    List.map
+      (fun binder ->
+        let id = binder.Types.binder_id and kind = binder.Types.binder_kind in
+        let ty =
+          match indices with
+          | Some indices when List.mem id indices -> Types.fresh ~level:ctx.st.level kind
+          | _ when constructor.Kind.gadt ->
+              let fresh = Types.fresh_binder ~name:binder.Types.binder_name kind in
+              Types.TSkolem (fresh, ctx.st.level)
+          | _ -> Types.fresh ~level:ctx.st.level kind
+        in
+        (id, ty)
+      )
+      binders
+  in
+  let constraints = List.map (Types.subst_constraint mapping) constraints in
+  let body = if mapping = [] then body else Types.subst mapping body in
+  (constraints, body, constructor.Kind.gadt && Option.is_none indices)
 
 let rec pattern_refines ctx (pattern : Core_ast.pattern) =
   match pattern.node with
@@ -933,7 +1221,10 @@ let rec check_pattern_node ctx (pattern : Core_ast.pattern) expected =
   | Core_ast.P_con (qname, patterns) -> (
       match lookup_constructor_opt ctx qname with
       | Some constructor ->
-          let scheme, refining = constructor_pattern_scheme ctx constructor in
+          let constraints, scheme, refining = constructor_pattern_parts ctx constructor in
+          if ctx.checking_synonym then
+            wanted_constraints ctx ~span:pattern.span constraints
+          else add_coercible_assumptions ctx constraints;
           let result, pairs = constructor_arguments pattern.span scheme patterns in
           if refining then unify_refining ctx ~span:pattern.span result expected
           else unify_at ctx ~span:pattern.span result expected;
@@ -1148,7 +1439,7 @@ let rec infer_expr ctx (expr : Core_ast.expr) : Typed_ast.expr =
   match expr.node with
   | Core_ast.E_var qname ->
       let scheme = lookup_value ctx expr.span qname in
-      at (instantiate ctx scheme) (Typed_ast.E_var qname)
+      at (instantiate_use ctx ~span:expr.span scheme) (Typed_ast.E_var qname)
   | Core_ast.E_con qname ->
       let scheme =
         match lookup_constructor_opt ctx qname with
@@ -1161,7 +1452,7 @@ let rec infer_expr ctx (expr : Core_ast.expr) : Typed_ast.expr =
                   (qname_string (qname_path qname))
           )
       in
-      at (instantiate ctx scheme) (Typed_ast.E_con qname)
+      at (instantiate_use ctx ~span:expr.span scheme) (Typed_ast.E_con qname)
   | Core_ast.E_literal literal ->
       at (literal_ty ctx expr.span literal) (Typed_ast.E_literal literal)
   | Core_ast.E_variant name ->
@@ -1170,7 +1461,7 @@ let rec infer_expr ctx (expr : Core_ast.expr) : Typed_ast.expr =
         (variant_ty ctx expr.span (Types.TRow_extend (name, unit_ty ctx expr.span, row)))
         (Typed_ast.E_variant name)
   | Core_ast.E_type typ ->
-      let resolved = resolve_type ctx typ in
+      let resolved = resolve_type_unchecked ctx typ in
       at (type_id_ty ctx expr.span) (Typed_ast.E_type (typ, resolved))
   | Core_ast.E_annot (inner, annotation) ->
       let ty = resolve_type ctx annotation in
@@ -1253,7 +1544,9 @@ let rec infer_expr ctx (expr : Core_ast.expr) : Typed_ast.expr =
       at typ (Typed_ast.E_apply (tag, payload))
   | Core_ast.E_apply (function_, argument) ->
       let function' = infer_expr ctx function_ in
-      let function_ty = instantiate ctx function'.Typed_ast.typ in
+      let function_ty =
+        instantiate_use ctx ~span:function_.Core_ast.span function'.Typed_ast.typ
+      in
       let domain, codomain =
         match top ctx function_ty with
         | Types.TArrow (domain, codomain) -> (domain, codomain)
@@ -1312,7 +1605,7 @@ let rec infer_expr ctx (expr : Core_ast.expr) : Typed_ast.expr =
 and check_expr ctx (expr : Core_ast.expr) expected : Typed_ast.expr =
   let at typ node = Typed_ast.at expr.span typ node in
   match Types.repr expected with
-  | Types.TForall _ -> check_scheme ctx expr expected
+  | Types.TForall _ | Types.TQual _ -> check_scheme ctx expr expected
   | _ -> (
       match expr.node with
       | Core_ast.E_fun (pattern, body) ->
@@ -1382,7 +1675,7 @@ and check_expr ctx (expr : Core_ast.expr) expected : Typed_ast.expr =
       | Core_ast.E_annot (inner, annotation) ->
           let ty = resolve_type ctx annotation in
           let inner' = check_scheme ctx inner ty in
-          unify_at ctx ~span:expr.span (instantiate ctx ty) expected;
+          unify_at ctx ~span:expr.span (instantiate_use ctx ~span:expr.span ty) expected;
           at expected (Typed_ast.E_annot (inner', annotation))
       | Core_ast.E_neg inner ->
           if is_prim_ty ctx "Float" (top ctx expected) then
@@ -1398,54 +1691,63 @@ and check_expr ctx (expr : Core_ast.expr) expected : Typed_ast.expr =
 
 and infer_and_unify ctx expr expected =
   let typed = infer_expr ctx expr in
-  unify_at ctx ~span:expr.span (instantiate ctx typed.Typed_ast.typ) expected;
+  unify_at ctx ~span:expr.span
+    (instantiate_use ctx ~span:expr.span typed.Typed_ast.typ)
+    expected;
   { typed with Typed_ast.typ = expected }
 
 and check_scheme ctx (expr : Core_ast.expr) scheme =
-  match Types.repr scheme with
-  | Types.TForall ([], body) ->
-      let typed = check_expr ctx expr body in
-      { typed with Typed_ast.typ = scheme }
-  | Types.TForall (binders, body) ->
-      if not (nonexpansive expr) then
-        List.iter
-          (fun binder ->
-            if bound_occurs_bad binder body then
-              error expr.span
-                "value restriction: quantified type variable '%s' occurs in a \
-                 non-covariant position in an expansive expression"
-                binder.Types.binder_name
-          )
-          binders;
-      let saved_level = ctx.st.level and saved_lock = ctx.st.lock in
-      ctx.st.level <- saved_level + 1;
-      let mapping =
-        List.map
-          (fun binder ->
-            let fresh =
-              Types.fresh_binder ~name:binder.Types.binder_name binder.Types.binder_kind
-            in
-            (binder.Types.binder_id, Types.TSkolem (fresh, ctx.st.level))
-          )
-          binders
-      in
-      let scope =
-        List.map
-          (fun (_, skolem) ->
-            match skolem with
-            | Types.TSkolem (binder, _) -> (binder.Types.binder_name, skolem)
-            | _ -> assert false
-          )
-          mapping
-      in
-      let body' = Types.subst mapping body in
-      let typed =
-        check_expr { ctx with type_scope = scope @ ctx.type_scope } expr body'
-      in
-      ctx.st.level <- saved_level;
-      ctx.st.lock <- saved_lock;
-      { typed with Typed_ast.typ = scheme }
-  | _ -> check_expr ctx expr scheme
+  let binders, constraints, body = peel_leading scheme in
+  if binders = [] && constraints = [] then check_expr ctx expr body
+  else begin
+    let qualified = qualify constraints body in
+    let expansive = not (nonexpansive expr) in
+    if expansive then
+      List.iter
+        (fun binder ->
+          if bound_occurs_bad binder qualified then
+            error expr.span
+              "value restriction: quantified type variable '%s' occurs in a \
+               non-covariant position or in a constraint of an expansive expression"
+              binder.Types.binder_name
+        )
+        binders;
+    let saved_level = ctx.st.level and saved_lock = ctx.st.lock in
+    if binders <> [] then ctx.st.level <- saved_level + 1;
+    let mapping =
+      List.map
+        (fun binder ->
+          let fresh =
+            Types.fresh_binder ~name:binder.Types.binder_name binder.Types.binder_kind
+          in
+          (binder.Types.binder_id, Types.TSkolem (fresh, ctx.st.level))
+        )
+        binders
+    in
+    let scope =
+      List.map
+        (fun (_, skolem) ->
+          match skolem with
+          | Types.TSkolem (binder, _) -> (binder.Types.binder_name, skolem)
+          | _ -> assert false
+        )
+        mapping
+    in
+    let body' = if mapping = [] then body else Types.subst mapping body in
+    let constraints' = List.map (Types.subst_constraint mapping) constraints in
+    let inner_ctx = { ctx with type_scope = scope @ ctx.type_scope } in
+    let typed =
+      with_assumption_scope ctx (fun () ->
+          if expansive then wanted_constraints inner_ctx ~span:expr.span constraints'
+          else add_coercible_assumptions inner_ctx constraints';
+          check_expr inner_ctx expr body'
+      )
+    in
+    ctx.st.level <- saved_level;
+    ctx.st.lock <- saved_lock;
+    resolve_coercions ctx ~final:false;
+    { typed with Typed_ast.typ = scheme }
+  end
 
 and infer_match ctx span scrutinee arms ~expected =
   let scrutinee' = infer_expr ctx scrutinee in
@@ -1485,14 +1787,17 @@ and function_parts ctx pattern body domain expected =
     let checked = check_arm ctx arm domain ~expected in
     (checked.Typed_ast.arm_pattern, checked.Typed_ast.arm_body)
   else
-    let pattern, bindings = check_pattern_node ctx pattern domain in
-    let ctx = with_locals ctx bindings in
-    let body =
-      match expected with
-      | Some typ -> check_expr ctx body typ
-      | None -> infer_expr ctx body
-    in
-    (pattern, body)
+    with_assumption_scope ctx (fun () ->
+        let pattern, bindings = check_pattern_node ctx pattern domain in
+        let ctx = with_locals ctx bindings in
+        let body =
+          match expected with
+          | Some typ -> check_expr ctx body typ
+          | None -> infer_expr ctx body
+        in
+        resolve_coercions ctx ~final:false;
+        (pattern, body)
+    )
 
 and introduce_arm_vars ctx qvars =
   if qvars = [] then (ctx, [])
@@ -1514,59 +1819,67 @@ and introduce_arm_vars ctx qvars =
     ({ ctx with type_scope = scope @ ctx.type_scope }, scope)
 
 and check_arm ctx (arm : Core_ast.arm) scrutinee_ty ~expected =
-  let refining = pattern_refines ctx arm.arm_pattern || arm.arm_vars <> [] in
-  let saved_level = ctx.st.level and saved_lock = ctx.st.lock in
-  if refining then begin
-    ctx.st.level <- saved_level + 1;
-    ctx.st.lock <- saved_level + 1
-  end;
-  let equations = ref !(ctx.equations) in
-  let inherited = List.length !(ctx.equations) in
-  let ctx_branch = { ctx with equations } in
-  let ctx_branch, _scope = introduce_arm_vars ctx_branch arm.arm_vars in
-  let pattern', bindings = check_pattern_node ctx_branch arm.arm_pattern scrutinee_ty in
-  let result_unknown =
-    match expected with
-    | None -> true
-    | Some ty -> (
-        match top ctx ty with Types.TVar _ -> true | _ -> false
-      )
-  in
-  if result_unknown && List.length !equations > inherited then
-    error arm.arm_pattern.span
-      "a GADT pattern with a local type equality requires a known result type";
-  let ctx_body =
-    { ctx_branch with locals = bindings @ ctx_branch.locals; mono_local = true }
-  in
-  let body =
-    if refining then (
-      match expected with
-      | Some ty when not result_unknown -> check_expr ctx_body arm.arm_body ty
-      | _ ->
-          let body = infer_expr ctx_body arm.arm_body in
-          if has_skolem_from (saved_level + 1) body.Typed_ast.typ then
-            error arm.arm_body.span
-              "a local existential or branch type variable escapes its match arm";
-          body
-    )
-    else begin
+  let saved_assumptions = ctx.st.assumptions in
+  Fun.protect
+    ~finally:(fun () -> ctx.st.assumptions <- saved_assumptions)
+    (fun () ->
+      let refining = pattern_refines ctx arm.arm_pattern || arm.arm_vars <> [] in
+      let saved_level = ctx.st.level and saved_lock = ctx.st.lock in
+      if refining then begin
+        ctx.st.level <- saved_level + 1;
+        ctx.st.lock <- saved_level + 1
+      end;
+      let equations = ref !(ctx.equations) in
+      let inherited = List.length !(ctx.equations) in
+      let ctx_branch = { ctx with equations } in
+      let ctx_branch, _scope = introduce_arm_vars ctx_branch arm.arm_vars in
+      let pattern', bindings =
+        check_pattern_node ctx_branch arm.arm_pattern scrutinee_ty
+      in
+      let result_unknown =
+        match expected with
+        | None -> true
+        | Some ty -> (
+            match top ctx ty with Types.TVar _ -> true | _ -> false
+          )
+      in
+      if result_unknown && List.length !equations > inherited then
+        error arm.arm_pattern.span
+          "a GADT pattern with a local type equality requires a known result type";
+      let ctx_body =
+        { ctx_branch with locals = bindings @ ctx_branch.locals; mono_local = true }
+      in
+      let body =
+        if refining then (
+          match expected with
+          | Some ty when not result_unknown -> check_expr ctx_body arm.arm_body ty
+          | _ ->
+              let body = infer_expr ctx_body arm.arm_body in
+              if has_skolem_from (saved_level + 1) body.Typed_ast.typ then
+                error arm.arm_body.span
+                  "a local existential or branch type variable escapes its match arm";
+              body
+        )
+        else begin
+          ctx.st.level <- saved_level;
+          ctx.st.lock <- saved_lock;
+          let ctx_body = with_locals ctx bindings in
+          match expected with
+          | Some ty -> check_expr ctx_body arm.arm_body ty
+          | None -> infer_expr ctx_body arm.arm_body
+        end
+      in
       ctx.st.level <- saved_level;
       ctx.st.lock <- saved_lock;
-      let ctx_body = with_locals ctx bindings in
-      match expected with
-      | Some ty -> check_expr ctx_body arm.arm_body ty
-      | None -> infer_expr ctx_body arm.arm_body
-    end
-  in
-  ctx.st.level <- saved_level;
-  ctx.st.lock <- saved_lock;
-  (* Infer an unknown result under the lock, but only unify it with the outer
+      (* Infer an unknown result under the lock, but only unify it with the outer
      expectation once we know it uses neither local equations nor skolems. *)
-  if refining && result_unknown then
-    Option.iter
-      (fun ty -> unify_at ctx ~span:arm.arm_body.span ty body.Typed_ast.typ)
-      expected;
-  { Typed_ast.arm_vars = arm.arm_vars; arm_pattern = pattern'; arm_body = body }
+      if refining && result_unknown then
+        Option.iter
+          (fun ty -> unify_at ctx ~span:arm.arm_body.span ty body.Typed_ast.typ)
+          expected;
+      resolve_coercions ctx ~final:false;
+      { Typed_ast.arm_vars = arm.arm_vars; arm_pattern = pattern'; arm_body = body }
+    )
 
 and check_mode ctx (value : Core_ast.expr) mode =
   match mode with
@@ -1603,6 +1916,7 @@ and infer_let_group ctx (group : Core_ast.let_group) =
         group.bindings modes
     in
     ctx.st.level <- outer;
+    resolve_coercions ctx ~final:false;
     let bindings =
       List.map2
         (fun binding (mode, value) ->
@@ -1641,6 +1955,7 @@ and infer_let_group ctx (group : Core_ast.let_group) =
           let mode = prepare_mode ctx_acc ~recursive:false ~signature:None ~binding in
           let value = check_mode ctx_acc binding.Core_ast.bind_value mode in
           ctx.st.level <- outer;
+          resolve_coercions ctx_acc ~final:false;
           let expansive = not (nonexpansive binding.Core_ast.bind_value) in
           let scheme =
             mode_scheme ctx_acc ~level:outer ~expansive ~mono:ctx_acc.mono_local value
@@ -1672,12 +1987,13 @@ and infer_let_group ctx (group : Core_ast.let_group) =
 let make_context env =
   {
     env;
-    st = { level = 0; lock = 0; deferred = [] };
+    st = { level = 0; lock = 0; deferred = []; deferred_coercions = []; assumptions = [] };
     locals = [];
     module_bindings = [];
     type_scope = [];
     equations = ref [];
     mono_local = false;
+    checking_synonym = false;
   }
 
 let typed_binding (input : binding_input) value scheme =
@@ -1694,6 +2010,13 @@ let check_group env ~recursive inputs =
   match inputs with
   | [] -> []
   | _ ->
+      List.iter
+        (fun (input : binding_input) ->
+          match input.signature with
+          | Some scheme -> env.validate_signature input.span scheme
+          | None -> ()
+        )
+        inputs;
       if recursive then begin
         List.iter (fun input -> enforce_recursive_binding input.binding) inputs;
         ctx.st.level <- 1;
@@ -1719,7 +2042,7 @@ let check_group env ~recursive inputs =
             inputs modes
         in
         ctx.st.level <- 0;
-        resolve_deferred ctx;
+        settle ctx ~final:true;
         List.map2
           (fun input (mode, value) ->
             let expansive = not (nonexpansive input.binding.Core_ast.bind_value) in
@@ -1740,7 +2063,7 @@ let check_group env ~recursive inputs =
               in
               let value = check_mode ctx_acc input.binding.Core_ast.bind_value mode in
               ctx.st.level <- 0;
-              resolve_deferred ctx;
+              settle ctx_acc ~final:true;
               let expansive = not (nonexpansive input.binding.Core_ast.bind_value) in
               let scheme =
                 mode_scheme ctx_acc ~level:0 ~expansive ~mono:false value mode
@@ -1764,18 +2087,15 @@ let check_pattern env span params result result_rhs =
   let result_binders, ctx, matched =
     match result with
     | None -> ([], ctx, fresh_ty ctx)
-    | Some typ -> (
+    | Some typ ->
         let scheme = resolve_signature ctx typ in
-        match Types.repr scheme with
-        | Types.TForall (binders, body) ->
-            let scope =
-              List.map
-                (fun binder -> (binder.Types.binder_name, Types.TBound binder))
-                binders
-            in
-            (binders, { ctx with type_scope = scope @ ctx.type_scope }, body)
-        | body -> ([], ctx, body)
-      )
+        let binders, constraints, body = peel_leading scheme in
+        if constraints <> [] then
+          error typ.span "qualified pattern declarations are not supported in Phase 2a";
+        let scope =
+          List.map (fun binder -> (binder.Types.binder_name, Types.TBound binder)) binders
+        in
+        (binders, { ctx with type_scope = scope @ ctx.type_scope }, body)
   in
   let parameter_names = List.map text params in
   let build_scheme arguments =
@@ -1787,7 +2107,9 @@ let check_pattern env span params result result_rhs =
   in
   match result_rhs with
   | Core_ast.Pat_synonym pattern ->
-      let typed, bindings = check_pattern_node ctx pattern matched in
+      let typed, bindings =
+        check_pattern_node { ctx with checking_synonym = true } pattern matched
+      in
       let arguments =
         List.map
           (fun name ->
@@ -1798,7 +2120,7 @@ let check_pattern env span params result result_rhs =
           parameter_names
       in
       ctx.st.level <- 0;
-      resolve_deferred ctx;
+      settle ctx ~final:true;
       ( { pattern_scheme = build_scheme arguments; bidirectional = true },
         Typed_ast.Synonym typed
       )
@@ -1833,7 +2155,7 @@ let check_pattern env span params result result_rhs =
           | _ -> error span "a view pattern must return a tuple matching its arguments"
       in
       ctx.st.level <- 0;
-      resolve_deferred ctx;
+      settle ctx ~final:true;
       ( { pattern_scheme = build_scheme arguments; bidirectional = false },
         Typed_ast.View (partial, typed)
       )

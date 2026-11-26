@@ -53,12 +53,17 @@ let rec kind_of equations t =
   | TBound b -> b.binder_kind
   | TSkolem (b, _) -> b.binder_kind
   | TCon info -> info.kind
-  | TApp (f, _) -> (
-      match kind_of equations f with KArrow (_, result) -> result | _ -> KType
+  | TApp (f, x) -> (
+      match deref equations f with
+      | TCon info when is_core "Coercible" info ->
+          KArrow (kind_of equations x, KConstraint)
+      | _ -> (
+          match kind_of equations f with KArrow (_, result) -> result | _ -> KType
+        )
     )
   | TArrow _ -> KType
   | TTuple _ -> KType
-  | TForall (_, body) -> kind_of equations body
+  | TForall (_, body) | TQual (_, body) -> kind_of equations body
   | TRow_empty -> KRow
   | TRow_extend _ -> KRow
 
@@ -76,18 +81,21 @@ let rec occurs equations tv t =
   | TArrow (a, b) -> occurs equations tv a || occurs equations tv b
   | TTuple elements -> List.exists (occurs equations tv) elements
   | TForall (_, body) -> occurs equations tv body
+  | TQual (constraints, body) ->
+      occurs equations tv body
+      || List.exists (exists_constraint_type (occurs equations tv)) constraints
   | TRow_empty -> false
   | TRow_extend (_, field, rest) -> occurs equations tv field || occurs equations tv rest
 
-(** Metavariables only bind monotypes: a [forall] anywhere below the candidate is
-    impredicative, not just at its head. *)
+(** Metavariables only bind monotypes: nested quantifiers and evidence-bearing types must
+    be checked explicitly rather than captured by a metavariable. *)
 let rec contains_forall equations t =
   match deref equations t with
   | TVar _ | TBound _ | TSkolem _ | TCon _ | TRow_empty -> false
   | TApp (f, x) -> contains_forall equations f || contains_forall equations x
   | TArrow (a, b) -> contains_forall equations a || contains_forall equations b
   | TTuple elements -> List.exists (contains_forall equations) elements
-  | TForall _ -> true
+  | TForall _ | TQual _ -> true
   | TRow_extend (_, field, rest) ->
       contains_forall equations field || contains_forall equations rest
 
@@ -103,6 +111,9 @@ let rec contains_bound equations t =
   | TArrow (a, b) -> contains_bound equations a || contains_bound equations b
   | TTuple elements -> List.exists (contains_bound equations) elements
   | TForall (_, body) -> contains_bound equations body
+  | TQual (constraints, body) ->
+      contains_bound equations body
+      || List.exists (exists_constraint_type (contains_bound equations)) constraints
   | TRow_extend (_, field, rest) ->
       contains_bound equations field || contains_bound equations rest
 
@@ -118,6 +129,11 @@ let rec has_escaping_skolem equations ~level t =
       has_escaping_skolem equations ~level a || has_escaping_skolem equations ~level b
   | TTuple elements -> List.exists (has_escaping_skolem equations ~level) elements
   | TForall (_, body) -> has_escaping_skolem equations ~level body
+  | TQual (constraints, body) ->
+      has_escaping_skolem equations ~level body
+      || List.exists
+           (exists_constraint_type (has_escaping_skolem equations ~level))
+           constraints
   | TRow_extend (_, field, rest) ->
       has_escaping_skolem equations ~level field
       || has_escaping_skolem equations ~level rest
@@ -136,6 +152,9 @@ let rec lower_levels equations ~target t =
       lower_levels equations ~target b
   | TTuple elements -> List.iter (lower_levels equations ~target) elements
   | TForall (_, body) -> lower_levels equations ~target body
+  | TQual (constraints, body) ->
+      List.iter (iter_constraint_types (lower_levels equations ~target)) constraints;
+      lower_levels equations ~target body
   | TRow_extend (_, field, rest) ->
       lower_levels equations ~target field;
       lower_levels equations ~target rest
@@ -159,10 +178,21 @@ let seq first rest =
 (* Kind guards                                                         *)
 (* ------------------------------------------------------------------ *)
 
-let app_kinds_ok equations f x =
-  match kind_of equations f with
-  | KArrow (parameter, _) -> equal_kind parameter (kind_of equations x)
+let rec includes_constraint_kind = function
+  | KConstraint -> true
+  | KArrow (a, b) -> includes_constraint_kind a || includes_constraint_kind b
   | _ -> false
+
+let app_kinds_ok equations f x =
+  let argument_kind = kind_of equations x in
+  match deref equations f with
+  | TCon info when is_core "Coercible" info || is_core "TypeRep" info ->
+      not (includes_constraint_kind argument_kind)
+  | _ -> (
+      match kind_of equations f with
+      | KArrow (parameter, _) -> equal_kind parameter argument_kind
+      | _ -> false
+    )
 
 let arrow_kinds_ok equations a b = kind_is equations a KType && kind_is equations b KType
 
@@ -230,6 +260,10 @@ let rec unify_t ~gadt_level equations a b =
       else unify_pairs ~gadt_level equations Done (List.combine left right)
   | TForall (binders_a, body_a), TForall (binders_b, body_b) ->
       unify_foralls ~gadt_level equations binders_a body_a binders_b body_b
+  | TQual (left, body_l), TQual (right, body_r) ->
+      seq (unify_constraints ~gadt_level equations left right) (fun () ->
+          unify_t ~gadt_level equations body_l body_r
+      )
   | TSkolem (left, _), TSkolem (right, _) ->
       if left.binder_id = right.binder_id then Done
       else
@@ -309,6 +343,30 @@ and unify_foralls ~gadt_level equations binders_a body_a binders_b body_b =
         unify_t ~gadt_level equations
           (Types.subst mapping_a body_a)
           (Types.subst mapping_b body_b)
+
+and unify_constraints ~gadt_level equations left right =
+  match (left, right) with
+  | [], [] -> Done
+  | l :: ls, r :: rs ->
+      seq (unify_constraint ~gadt_level equations l r) (fun () ->
+          unify_constraints ~gadt_level equations ls rs
+      )
+  | _ -> Conflict "qualified types have different numbers of premises"
+
+and unify_constraint ~gadt_level equations left right =
+  let unify = unify_t ~gadt_level equations in
+  match (left, right) with
+  | CPred l, CPred r -> unify l r
+  | CRowFields (l, lr), CRowFields (r, rr) -> seq (unify l r) (fun () -> unify lr rr)
+  | CLacks (l, lp), CLacks (r, rp) ->
+      if List.length lp <> List.length rp then Conflict "lacks clauses differ"
+      else
+        seq (unify l r) (fun () ->
+            unify_pairs ~gadt_level equations Done (List.combine lp rp)
+        )
+  | CForall (l, lp, lh), CForall (r, rp, rh) ->
+      unify_foralls ~gadt_level equations l (qualify lp lh) r (qualify rp rh)
+  | _ -> Conflict "qualified types have different premises"
 
 and unify_pairs ~gadt_level equations accumulated pairs =
   match pairs with

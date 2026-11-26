@@ -456,6 +456,7 @@ let syntax_samples : (string * string) list =
     );
     ("trait-fundep", "pub trait Container f a | f -> a = { empty : f }");
     ("trait-multi-fundep", "trait Multi a b | a -> b, b -> a = { conv : a -> b }");
+    ("trait-composite-fundep", "trait Rel a b c d | a b -> c d, (c, d) -> b a = {}");
     ("impl-basic", "impl Show Int = { show = fun x -> x }");
     ("impl-constrained", "impl (Eq a) => Show (List a) = { show = fun x -> x }");
     ("impl-public", "pub impl Show Int = { show = fun x -> x }");

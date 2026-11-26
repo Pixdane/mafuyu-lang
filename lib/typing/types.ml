@@ -18,13 +18,16 @@ type kind =
   | KArrow of kind * kind
 
 type variance = Covariant | Contravariant | Invariant | Bivariant
+type role = Representational | Nominal
 
 type tcon_info = {
   stamp : int;
   name : string;
   kind : kind;
   mutable variances : variance list;
-  roles : Core_ast.role list;
+  mutable roles : role list;
+  origin_module : string;
+  visibility : Core_ast.visibility;
 }
 
 type binder = { binder_id : int; binder_name : string; binder_kind : kind }
@@ -38,8 +41,15 @@ type t =
   | TArrow of t * t
   | TTuple of t list
   | TForall of binder list * t
+  | TQual of constraint_ list * t
   | TRow_empty
   | TRow_extend of Symbol.t * t * t
+
+and constraint_ =
+  | CPred of t
+  | CLacks of t * t list
+  | CForall of binder list * constraint_ list * t
+  | CRowFields of t * t
 
 and tvar = {
   id : int;
@@ -67,9 +77,9 @@ let fresh ~level kind =
   incr next_var_id;
   TVar { id = !next_var_id; kind; level; link = None; lacks = [] }
 
-let make_con ~name ~kind ~variances ~roles =
+let make_con ~origin_module ~visibility ~name ~kind ~variances ~roles =
   incr next_stamp;
-  { stamp = !next_stamp; name; kind; variances; roles }
+  { stamp = !next_stamp; name; kind; variances; roles; origin_module; visibility }
 
 (* ------------------------------------------------------------------ *)
 (* Undo trail                                                          *)
@@ -202,18 +212,66 @@ let rec repr t =
     )
   | _ -> t
 
+let is_core name info =
+  String.equal info.origin_module "Core" && String.equal info.name name
+
+let rec strip_qualification t =
+  match repr t with TQual (_, body) -> strip_qualification body | t -> t
+
+let qualify constraints body =
+  match constraints with [] -> body | _ -> TQual (constraints, body)
+
+let peel t =
+  let rec loop binders constraints t =
+    match repr t with
+    | TForall (more, body) -> loop (List.rev_append more binders) constraints body
+    | TQual (more, body) -> loop binders (List.rev_append more constraints) body
+    | t -> (List.rev binders, List.rev constraints, t)
+  in
+  loop [] [] t
+
+let rec map_constraint_types f = function
+  | CPred predicate -> CPred (f predicate)
+  | CLacks (row, members) -> CLacks (f row, List.map f members)
+  | CForall (binders, premises, head) ->
+      CForall (binders, List.map (map_constraint_types f) premises, f head)
+  | CRowFields (head, row) -> CRowFields (f head, f row)
+
+let rec iter_constraint_types f = function
+  | CPred predicate -> f predicate
+  | CLacks (row, members) ->
+      f row;
+      List.iter f members
+  | CForall (_, premises, head) ->
+      List.iter (iter_constraint_types f) premises;
+      f head
+  | CRowFields (head, row) ->
+      f head;
+      f row
+
+let rec exists_constraint_type f = function
+  | CPred predicate -> f predicate
+  | CLacks (row, members) -> f row || List.exists f members
+  | CForall (_, premises, head) ->
+      f head || List.exists (exists_constraint_type f) premises
+  | CRowFields (head, row) -> f head || f row
+
 let rec kind_of t =
   match repr t with
   | TVar tv -> tv.kind
   | TBound b -> b.binder_kind
   | TSkolem (b, _) -> b.binder_kind
   | TCon info -> info.kind
-  | TApp (f, _) -> (
-      match kind_of f with KArrow (_, result) -> result | _ -> KType
+  | TApp (f, x) -> (
+      match repr f with
+      | TCon info when is_core "Coercible" info -> KArrow (kind_of x, KConstraint)
+      | _ -> (
+          match kind_of f with KArrow (_, result) -> result | _ -> KType
+        )
     )
   | TArrow _ -> KType
   | TTuple _ -> KType
-  | TForall (_, body) -> kind_of body
+  | TForall (_, body) | TQual (_, body) -> kind_of body
   | TRow_empty -> KRow
   | TRow_extend _ -> KRow
 
@@ -251,8 +309,19 @@ and pp prec t =
   | TForall (binders, body) ->
       let names = String.concat " " (List.map (fun b -> b.binder_name) binders) in
       paren (prec > 1) ("forall " ^ names ^ ". " ^ pp 1 body)
+  | TQual (constraints, body) ->
+      let head = String.concat ", " (List.map show_constraint constraints) in
+      let head = paren (List.length constraints <> 1) head in
+      paren (prec > 1) (head ^ " => " ^ pp 1 (repr body))
   | TRow_empty -> "{}"
   | TRow_extend _ -> show_row t
+
+and show_constraint = function
+  | CPred predicate -> show predicate
+  | CLacks (row, members) ->
+      show row ^ " \\ {" ^ String.concat ", " (List.map show members) ^ "}"
+  | CForall (binders, premises, head) -> show (TForall (binders, qualify premises head))
+  | CRowFields (head, row) -> "RowFields " ^ pp 3 (repr head) ^ " " ^ pp 3 (repr row)
 
 and show_row row =
   let rec fields acc t =
@@ -277,10 +346,7 @@ and show_row row =
 
 (** Replace [TBound] binders by their mapped type, respecting nested [forall] shadowing.
     Links are resolved so the result has no hidden indirection. *)
-let subst mapping t =
-  let remove binder mapping =
-    List.filter (fun (id, _) -> id <> binder.binder_id) mapping
-  in
+let rec subst mapping t =
   let rec go mapping t =
     match t with
     | TVar tv -> (
@@ -297,15 +363,26 @@ let subst mapping t =
     | TArrow (a, b) -> TArrow (go mapping a, go mapping b)
     | TTuple elements -> TTuple (List.map (go mapping) elements)
     | TForall (binders, body) ->
-        let inner =
-          List.fold_left (fun acc binder -> remove binder acc) mapping binders
-        in
+        let inner = without_binders binders mapping in
         TForall (binders, go inner body)
+    | TQual (constraints, body) ->
+        TQual (List.map (subst_constraint mapping) constraints, go mapping body)
     | TRow_empty -> t
     | TRow_extend (label, field, rest) ->
         TRow_extend (label, go mapping field, go mapping rest)
   in
   go mapping t
+
+and subst_constraint mapping = function
+  | CForall (binders, premises, head) ->
+      let inner = without_binders binders mapping in
+      CForall (binders, List.map (subst_constraint inner) premises, subst inner head)
+  | constraint_ -> map_constraint_types (subst mapping) constraint_
+
+and without_binders binders mapping =
+  List.filter
+    (fun (id, _) -> not (List.exists (fun b -> b.binder_id = id) binders))
+    mapping
 
 (** Instantiate all leading quantifiers only, leaving nested [forall]s alone. *)
 let instantiate ~level t =
@@ -339,6 +416,9 @@ let free_vars t =
         go b
     | TTuple elements -> List.iter go elements
     | TForall (_, body) -> go body
+    | TQual (constraints, body) ->
+        List.iter (iter_constraint_types go) constraints;
+        go body
     | TRow_empty -> ()
     | TRow_extend (_, field, rest) ->
         go field;
@@ -360,8 +440,90 @@ let rec freeze t =
   | TArrow (a, b) -> TArrow (freeze a, freeze b)
   | TTuple elements -> TTuple (List.map freeze elements)
   | TForall (binders, body) -> TForall (binders, freeze body)
+  | TQual (constraints, body) ->
+      TQual (List.map (map_constraint_types freeze) constraints, freeze body)
   | TRow_empty -> t
   | TRow_extend (label, field, rest) -> TRow_extend (label, freeze field, freeze rest)
+
+let rec map_constructors f t =
+  let go = map_constructors f in
+  match repr t with
+  | TCon info -> TCon (f info)
+  | TApp (head, arg) -> TApp (go head, go arg)
+  | TArrow (domain, codomain) -> TArrow (go domain, go codomain)
+  | TTuple elements -> TTuple (List.map go elements)
+  | TForall (binders, body) -> TForall (binders, go body)
+  | TQual (constraints, body) ->
+      TQual (List.map (map_constraint_types go) constraints, go body)
+  | TRow_extend (label, field, rest) -> TRow_extend (label, go field, go rest)
+  | (TVar _ | TBound _ | TSkolem _ | TRow_empty) as t -> t
+
+let equal a b =
+  let rec bind scope left right =
+    match (left, right) with
+    | [], [] -> Some scope
+    | a :: left, b :: right when equal_kind a.binder_kind b.binder_kind ->
+        bind ((a.binder_id, b.binder_id) :: scope) left right
+    | _ -> None
+  in
+  let pairwise f a b = List.length a = List.length b && List.for_all2 f a b in
+  let sorted_row row =
+    let rec collect reversed row =
+      match repr row with
+      | TRow_extend (label, field, tail) -> collect ((label, field) :: reversed) tail
+      | tail ->
+          ( List.stable_sort (fun (a, _) (b, _) -> Symbol.compare a b) (List.rev reversed),
+            tail
+          )
+    in
+    collect [] row
+  in
+  let rec ty scope a b =
+    let a = repr a and b = repr b in
+    (scope = [] && a == b)
+    ||
+    match (a, b) with
+    | TVar a, TVar b -> a.id = b.id
+    | TBound a, TBound b -> (
+        match List.assoc_opt a.binder_id scope with
+        | Some mapped -> mapped = b.binder_id
+        | None ->
+            a.binder_id = b.binder_id
+            && not (List.exists (fun (_, id) -> id = b.binder_id) scope)
+      )
+    | TSkolem (a, _), TSkolem (b, _) -> a.binder_id = b.binder_id
+    | TCon a, TCon b -> a.stamp = b.stamp
+    | TApp (f, x), TApp (g, y) | TArrow (f, x), TArrow (g, y) ->
+        ty scope f g && ty scope x y
+    | TTuple a, TTuple b -> pairwise (ty scope) a b
+    | TForall (a, body_a), TForall (b, body_b) ->
+        Option.fold ~none:false
+          ~some:(fun scope -> ty scope body_a body_b)
+          (bind scope a b)
+    | TQual (a, body_a), TQual (b, body_b) ->
+        pairwise (constraint_ scope) a b && ty scope body_a body_b
+    | TRow_empty, TRow_empty -> true
+    | TRow_extend (l, a, rest_a), TRow_extend (r, b, rest_b) when Symbol.equal l r ->
+        ty scope a b && ty scope rest_a rest_b
+    | TRow_extend _, TRow_extend _ ->
+        let fields_a, tail_a = sorted_row a and fields_b, tail_b = sorted_row b in
+        pairwise (fun (l, a) (r, b) -> Symbol.equal l r && ty scope a b) fields_a fields_b
+        && ty scope tail_a tail_b
+    | _ -> false
+  and constraint_ scope a b =
+    match (a, b) with
+    | CPred a, CPred b -> ty scope a b
+    | CRowFields (a, r), CRowFields (b, s) -> ty scope a b && ty scope r s
+    | CLacks (a, xs), CLacks (b, ys) -> ty scope a b && pairwise (ty scope) xs ys
+    | CForall (a, pre_a, head_a), CForall (b, pre_b, head_b) ->
+        Option.fold ~none:false
+          ~some:(fun scope ->
+            pairwise (constraint_ scope) pre_a pre_b && ty scope head_a head_b
+          )
+          (bind scope a b)
+    | _ -> false
+  in
+  ty [] a b
 
 let spine t =
   let rec go acc t =

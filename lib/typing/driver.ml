@@ -33,7 +33,6 @@ let fail phase span format =
     format
 
 let module_fail span format = fail Diagnostic.Module span format
-let kind_fail span format = fail Diagnostic.Kind span format
 let type_fail span format = fail Diagnostic.Type span format
 let ( let* ) = Result.bind
 let find table name = Hashtbl.find_opt table name
@@ -271,7 +270,7 @@ let freeze_export span name typ =
 let register_nominals (lowering : lowering) name (headers : Kind.checked_headers) =
   let rec arity n typ =
     match Types.repr typ with
-    | Types.TForall (_, body) -> arity n body
+    | Types.TForall (_, body) | Types.TQual (_, body) -> arity n body
     | Types.TArrow (_, result) -> arity (n + 1) result
     | _ -> n
   in
@@ -406,7 +405,8 @@ let lower_program (lowering : lowering) ~name ~headers ~program ~imports ~env
   in
   lowering.modules <- { D.name; declarations } :: lowering.modules
 
-let check_program ~lowering ~name ~is_stdlib ~interfaces program =
+let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
+    ~prior_instances program =
   let imports = imports ~interfaces program in
   let import_kind = lookup_import imports imports.kinds Module_iface.find_kind in
   let import_type = lookup_import imports imports.types Module_iface.find_type in
@@ -420,6 +420,57 @@ let check_program ~lowering ~name ~is_stdlib ~interfaces program =
       ~imports:{ Kind.lookup_kind = import_kind; lookup_type = import_type }
       program
   in
+  let traits, instances =
+    Trait_check.check ~module_name:name ~env:headers.env ~types:headers.types ~is_root
+      ~prior_traits ~prior_instances program
+  in
+  let all_traits = List.rev_append traits prior_traits in
+  let validate_signature span typ =
+    Trait_check.validate_signature ~traits:all_traits span typ
+  in
+  List.iter
+    (fun (decl : C.decl) ->
+      let type_name =
+        match decl.node with
+        | C.D_type (_, def) -> Some def.type_name
+        | C.D_newtype (_, def) -> Some def.newtype_name
+        | C.D_alias (_, name, _, _) -> Some name
+        | _ -> None
+      in
+      Option.iter
+        (fun name ->
+          match headers.env.lookup_type [ text name ] with
+          | Some (Kind.Nominal nominal) ->
+              List.iter
+                (fun (_, scheme) -> validate_signature decl.span scheme)
+                nominal.fields;
+              List.iter
+                (fun (_, (ctor : Kind.constructor)) ->
+                  Trait_check.validate_signature ~purity:(not ctor.gadt)
+                    ~traits:all_traits decl.span ctor.scheme
+                )
+                nominal.constructors
+          | Some (Kind.Alias { params; body; _ }) ->
+              validate_signature decl.span (Types.TForall (params, body))
+          | None -> assert false
+        )
+        type_name
+    )
+    program;
+  let newtypes = Hashtbl.create 8 in
+  let add_newtype = function
+    | Kind.Nominal nominal ->
+        Option.iter
+          (fun repr -> Hashtbl.add newtypes nominal.info.stamp repr)
+          nominal.newtype_rhs
+    | Kind.Alias _ -> ()
+  in
+  List.iter (fun (decl : Kind.declaration) -> add_newtype decl.entry) headers.types;
+  Names.iter
+    (fun _ iface ->
+      List.iter (fun (_, entry) -> add_newtype entry) (Module_iface.types iface)
+    )
+    imports.qualified;
   let constructors = Hashtbl.create 16 in
   let records =
     List.filter_map
@@ -488,16 +539,18 @@ let check_program ~lowering ~name ~is_stdlib ~interfaces program =
       lookup_constructor;
       lookup_pattern = local_or ~current:name (find patterns) import_pattern;
       records = records @ imported_records;
+      lookup_newtype = find newtypes;
+      validate_signature;
     }
   in
-  let skipped_builtin key =
-    is_stdlib && (String.equal key "coerce" || String.equal key "pack")
-  in
+  let skipped_builtin key = is_stdlib && String.equal key "pack" in
   let register_signature (decl : C.decl) visibility symbol typ =
     let key = text symbol in
-    if not (skipped_builtin key) then
+    if not (skipped_builtin key) then (
       let scheme = Kind.signature headers.env typ in
+      validate_signature typ.span scheme;
       unique signatures decl.span "value signature" key (visibility, decl.span, scheme)
+    )
   in
   let definitions_order =
     List.filter_map
@@ -517,8 +570,7 @@ let check_program ~lowering ~name ~is_stdlib ~interfaces program =
               module_fail decl.span "pattern %s duplicates a constructor" key;
             unique definitions decl.span "definition" key decl;
             Some key
-        | C.D_trait _ | C.D_impl _ ->
-            kind_fail decl.span "trait and impl checking is not part of Phase 1a"
+        | C.D_trait _ | C.D_impl _ -> None
         | C.D_open _ | C.D_extend _ | C.D_override _ ->
             type_fail decl.span "open dispatch checking is not part of Phase 1a"
         | _ -> None
@@ -604,7 +656,7 @@ let check_program ~lowering ~name ~is_stdlib ~interfaces program =
   let iface =
     Module_iface.create ~kinds:headers.kinds ~types:headers.types
       ~values:(Names.bindings !exported_values)
-      ~patterns:!exported_patterns
+      ~patterns:!exported_patterns ~traits ~instances
   in
   Option.iter
     (fun lowering ->
@@ -621,8 +673,13 @@ let with_source by_file (error : Diagnostic.t) =
       Diagnostic.with_source Stdlib_source.source error
   | None -> error
 
-let check_sources_with ~lowering sources =
+let check_sources_with ?root ~lowering sources =
   let* inputs = indexed_sources sources in
+  let root =
+    match root with
+    | Some _ as root -> root
+    | None -> List.fold_left (fun _ (input : input) -> Some input.name) None inputs
+  in
   let by_file = Names.of_list sources in
   try
     let by_name = Hashtbl.create (List.length inputs) in
@@ -669,32 +726,49 @@ let check_sources_with ~lowering sources =
     in
     let* core = Frontend.load_stdlib () in
     let core =
-      check_program ~lowering ~name:"Core" ~is_stdlib:true ~interfaces:Names.empty core
+      check_program ~lowering ~name:"Core" ~is_stdlib:true ~is_root:false
+        ~interfaces:Names.empty ~prior_traits:[] ~prior_instances:[] core
     in
-    let _, checked =
+    let _, _, _, checked =
       List.fold_left
-        (fun (interfaces, acc) input ->
+        (fun (interfaces, prior_traits, prior_instances, acc) (input : input) ->
           let checked =
-            check_program ~lowering ~name:input.name ~is_stdlib:false ~interfaces
+            check_program ~lowering ~name:input.name ~is_stdlib:false
+              ~is_root:(root = Some input.name) ~interfaces ~prior_traits ~prior_instances
               input.program
           in
-          (Names.add input.name checked.iface interfaces, checked :: acc)
+          ( Names.add input.name checked.iface interfaces,
+            List.rev_append (Module_iface.traits checked.iface) prior_traits,
+            List.rev_append (Module_iface.instances checked.iface) prior_instances,
+            checked :: acc
+          )
         )
-        (Names.singleton "Core" core.iface, [])
+        ( Names.singleton "Core" core.iface,
+          Module_iface.traits core.iface,
+          Module_iface.instances core.iface,
+          []
+        )
         ordered
     in
     Ok (List.rev checked)
   with
-  | Module_error error | Kind.Error error | Infer.Error error | Pattern.Error error ->
+  | Module_error error
+  | Kind.Error error
+  | Infer.Error error
+  | Pattern.Error error
+  | Trait_check.Error error
+  ->
     Error (with_source by_file error)
 
-let typecheck_sources = check_sources_with ~lowering:None
+let typecheck_sources sources = check_sources_with ~lowering:None sources
 let check_sources sources = check_sources_with ~lowering:(Some (make_lowering ())) sources
 
-let compile_sources sources =
+let compile_sources_with_root ?root sources =
   let lowering = make_lowering () in
-  let* _ = check_sources_with ~lowering:(Some lowering) sources in
+  let* _ = check_sources_with ?root ~lowering:(Some lowering) sources in
   Ok (List.rev_map Anf.lower lowering.modules)
+
+let compile_sources sources = compile_sources_with_root sources
 
 let run_sources ?print ?entry sources =
   match (entry, List.fold_left (fun _ (file, _) -> Some file) None sources) with
@@ -702,7 +776,7 @@ let run_sources ?print ?entry sources =
       Error (Diagnostic.make Diagnostic.Module (Span.initial "") "no source modules")
   | entry, Some path ->
       let entry = Option.value entry ~default:(module_name path) in
-      let* modules = compile_sources sources in
+      let* modules = compile_sources_with_root ~root:entry sources in
       Eval.run ?print ~entry modules
       |> Result.map_error (with_source (Names.of_list sources))
 

@@ -156,12 +156,15 @@ let clone_for_check ty =
     | Types.TArrow (domain, codomain) -> Types.TArrow (go domain, go codomain)
     | Types.TTuple elements -> Types.TTuple (List.map go elements)
     | Types.TForall (binders, body) -> Types.TForall (binders, go body)
+    | Types.TQual (constraints, body) ->
+        Types.TQual (List.map (Types.map_constraint_types go) constraints, go body)
     | Types.TRow_extend (label, field, rest) ->
         Types.TRow_extend (label, go field, go rest)
   in
   go ty
 
-let instantiate_signature scheme = Types.instantiate ~level:0 scheme
+let instantiate_signature scheme =
+  Types.instantiate ~level:0 scheme |> Types.strip_qualification
 
 (** Returns the constructor argument types instantiated under the unification that made
     the constructor reachable. [None] means a concrete clash. *)
@@ -605,7 +608,7 @@ let rec inhabited env depth ty =
     | Types.TVar _ | Types.TBound _ | Types.TSkolem _ -> true
     | Types.TArrow _ -> true
     | Types.TTuple elements -> List.for_all (inhabited env (depth + 1)) elements
-    | Types.TForall (_, body) -> inhabited env (depth + 1) body
+    | Types.TForall (_, body) | Types.TQual (_, body) -> inhabited env (depth + 1) body
     | Types.TRow_empty -> true
     | Types.TRow_extend (_, field, rest) ->
         inhabited env (depth + 1) field && inhabited env (depth + 1) rest

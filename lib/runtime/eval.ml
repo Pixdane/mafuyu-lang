@@ -134,6 +134,7 @@ let primitives ~print =
          | _ -> raise (Value.Error "ref_set expects a Ref")
        )
     );
+  add "%coerce" (Value.VFun1 Fun.id);
   table
 
 (* -------------------------------------------------------------------------- *)
