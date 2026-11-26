@@ -16,6 +16,9 @@ type join = { join_param : D.local option; join_body : Anf.term; join_env : env 
 
 and env = {
   globals : (string * string, Value.value) Hashtbl.t;
+  slots : (string * string, Value.value option ref) Hashtbl.t;
+      (* Dictionary slots allocated before any initializer runs. A slot stays [None]
+         only while the module's first initialization step is still in progress. *)
   vars : Value.value IntMap.t;
   rec_vars : (int, Value.value) Hashtbl.t list;
       (* Right-hand sides of a recursive group are evaluated against a shared table so
@@ -47,8 +50,8 @@ exception Closure of closure
 exception Constructor of constructor_state
 exception Runtime_error of Span.t * string
 
-let empty_env globals =
-  { globals; vars = IntMap.empty; rec_vars = []; memos = []; joins = [] }
+let empty_env globals slots =
+  { globals; slots; vars = IntMap.empty; rec_vars = []; memos = []; joins = [] }
 
 let bind_local env local value = { env with vars = IntMap.add local value env.vars }
 
@@ -94,8 +97,60 @@ let int_binary name operation =
 let int_compare name operation =
   int_binary name (fun left right -> Value.VBool (operation left right))
 
-let primitives ~print =
-  let table = Hashtbl.create 16 in
+let call2 call fn first second = call (call fn first) second
+
+let bool_result name = function
+  | Value.VBool flag -> flag
+  | _ -> raise (Value.Error (name ^ " did not return a Bool"))
+
+let string_result name = function
+  | Value.VString text -> text
+  | _ -> raise (Value.Error (name ^ " did not return a String"))
+
+let int_result name = function
+  | Value.VInt number -> number
+  | _ -> raise (Value.Error (name ^ " did not return an Int"))
+
+let sign number = if number < 0 then -1 else if number > 0 then 1 else 0
+
+let ordering_sign call convert ordering =
+  sign (int_result "ordering converter" (call convert ordering))
+
+let aligned_fields name entries fields =
+  if Array.length fields <> Array.length entries then
+    raise
+      (Value.Error
+         (name ^ " received a record whose slots do not match the row dictionary")
+      );
+  Array.iteri
+    (fun index (label, _) ->
+      if label <> fst entries.(index) then
+        raise
+          (Value.Error
+             (name ^ " received a record whose slots do not match the row dictionary")
+          )
+    )
+    fields
+
+let record_fields name rowdict record_ =
+  let entries = Value.row_dict_entries rowdict in
+  match record_ with
+  | Value.VRec { fields; _ } ->
+      aligned_fields name entries fields;
+      (entries, fields)
+  | _ -> raise (Value.Error (name ^ " expects Rec values"))
+
+let variant_slot name rowdict value =
+  match value with
+  | Value.VPolyVar { sym; depth; payload; _ } -> (
+      match Value.row_dict_variant_id sym depth rowdict with
+      | index, dict -> (index, dict, sym, payload)
+      | exception Value.Error message -> raise (Value.Error (name ^ ": " ^ message))
+    )
+  | _ -> raise (Value.Error (name ^ " expects Variant values"))
+
+let primitives ~print ~call =
+  let table = Hashtbl.create 32 in
   let add name value = Hashtbl.add table name value in
   let emit value =
     match value with
@@ -115,6 +170,152 @@ let primitives ~print =
   add "%int_le" (int_compare "int comparison" ( <= ));
   add "%int_gt" (int_compare "int comparison" ( > ));
   add "%int_ge" (int_compare "int comparison" ( >= ));
+  add "%int_to_string"
+    (Value.VFun1
+       (fun value -> Value.VString (string_of_int (int_result "int_to_string" value)))
+    );
+  add "%bool_to_string"
+    (Value.VFun1
+       (fun value ->
+         match value with
+         | Value.VBool flag -> Value.VString (if flag then "true" else "false")
+         | _ -> raise (Value.Error "bool_to_string expects a Bool")
+       )
+    );
+  add "%str_concat"
+    (Value.VFun2
+       (fun left right ->
+         Value.VString (string_result "str_concat" left ^ string_result "str_concat" right)
+       )
+    );
+  add "%str_eq"
+    (Value.VFun2
+       (fun left right ->
+         Value.VBool
+           (String.equal (string_result "str_eq" left) (string_result "str_eq" right))
+       )
+    );
+  add "%str_cmp"
+    (Value.VFun2
+       (fun left right ->
+         Value.VInt
+           (sign
+              (String.compare
+                 (string_result "str_cmp" left)
+                 (string_result "str_cmp" right)
+              )
+           )
+       )
+    );
+  add "%rec_eq"
+    (Value.VFun3
+       (fun rowdict left right ->
+         let entries, left = record_fields "rec_eq" rowdict left in
+         let _, right = record_fields "rec_eq" rowdict right in
+         let rec loop index =
+           index >= Array.length entries
+           ||
+           let _, dict = entries.(index) in
+           bool_result "Eq.eq"
+             (call2 call (Value.dict_method dict 0) (snd left.(index)) (snd right.(index)))
+           && loop (index + 1)
+         in
+         Value.VBool (loop 0)
+       )
+    );
+  add "%variant_eq"
+    (Value.VFun3
+       (fun rowdict left right ->
+         let index_left, dict_left, _, payload_left =
+           variant_slot "variant_eq" rowdict left
+         in
+         let index_right, _, _, payload_right = variant_slot "variant_eq" rowdict right in
+         if index_left <> index_right then Value.VBool false
+         else
+           Value.VBool
+             (bool_result "Eq.eq"
+                (call2 call (Value.dict_method dict_left 0) payload_left payload_right)
+             )
+       )
+    );
+  add "%rec_cmp"
+    (Value.VFun4
+       (fun rowdict convert left right ->
+         let entries, left = record_fields "rec_cmp" rowdict left in
+         let _, right = record_fields "rec_cmp" rowdict right in
+         let rec loop index =
+           if index >= Array.length entries then 0
+           else
+             let _, dict = entries.(index) in
+             let ordering =
+               call2 call (Value.dict_method dict 0) (snd left.(index)) (snd right.(index))
+             in
+             let result = ordering_sign call convert ordering in
+             if result <> 0 then result else loop (index + 1)
+         in
+         Value.VInt (loop 0)
+       )
+    );
+  add "%variant_cmp"
+    (Value.VFun4
+       (fun rowdict convert left right ->
+         let index_left, dict_left, _, payload_left =
+           variant_slot "variant_cmp" rowdict left
+         in
+         let index_right, _, _, payload_right =
+           variant_slot "variant_cmp" rowdict right
+         in
+         if index_left <> index_right then Value.VInt (Int.compare index_left index_right)
+         else
+           let ordering =
+             call2 call (Value.dict_method dict_left 0) payload_left payload_right
+           in
+           Value.VInt (ordering_sign call convert ordering)
+       )
+    );
+  add "%rec_show"
+    (Value.VFun2
+       (fun rowdict record_ ->
+         let entries, fields = record_fields "rec_show" rowdict record_ in
+         let buffer = Buffer.create 64 and visible = ref 0 in
+         Buffer.add_string buffer "#{";
+         Array.iteri
+           (fun index (label, value) ->
+             if index = 0 || fst entries.(index) <> fst entries.(index - 1) then begin
+               if !visible > 0 then Buffer.add_string buffer ", "
+               else Buffer.add_char buffer ' ';
+               incr visible;
+               Buffer.add_string buffer (Symbol.name_of_id label);
+               Buffer.add_string buffer " = ";
+               let _, dict = entries.(index) in
+               Buffer.add_string buffer
+                 (string_result "Show.show" (call (Value.dict_method dict 0) value))
+             end
+           )
+           fields;
+         if !visible > 0 then Buffer.add_char buffer ' ';
+         Buffer.add_char buffer '}';
+         Value.VString (Buffer.contents buffer)
+       )
+    );
+  add "%variant_show"
+    (Value.VFun2
+       (fun rowdict value ->
+         let _, dict, symbol, payload = variant_slot "variant_show" rowdict value in
+         let buffer = Buffer.create 32 in
+         Buffer.add_char buffer '`';
+         Buffer.add_string buffer (Symbol.name_of_id symbol);
+         ( match payload with
+         | Value.VUnit -> ()
+         | payload ->
+             Buffer.add_char buffer '(';
+             Buffer.add_string buffer
+               (string_result "Show.show" (call (Value.dict_method dict 0) payload));
+             Buffer.add_char buffer ')'
+         );
+         Value.VString (Buffer.contents buffer)
+       )
+    );
   add "%ref_new" (Value.VFun1 (fun value -> Value.VRef (ref value)));
   add "%ref_get"
     (Value.VFun1
@@ -226,9 +427,22 @@ let rec eval_atom span env atom =
       | None -> runtime_error span (Printf.sprintf "unbound local %d at runtime" local)
     )
   | Anf.Var (D.Global (module_name, name)) -> (
-      match Hashtbl.find_opt env.globals (module_name, name) with
-      | Some value -> value
-      | None -> runtime_error span (Printf.sprintf "unbound global %s.%s" module_name name)
+      match Hashtbl.find_opt env.slots (module_name, name) with
+      | Some slot -> (
+          match !slot with
+          | Some value -> value
+          | None ->
+              runtime_error span
+                (Printf.sprintf "dictionary slot %s.%s read before initialization"
+                   module_name name
+                )
+        )
+      | None -> (
+          match Hashtbl.find_opt env.globals (module_name, name) with
+          | Some value -> value
+          | None ->
+              runtime_error span (Printf.sprintf "unbound global %s.%s" module_name name)
+        )
     )
   | Anf.Literal literal -> protected span (fun () -> Value.literal literal)
   | Anf.Constructor constructor ->
@@ -334,6 +548,89 @@ and loop = function
       | Anf.Row_remove (base, label) ->
           let base = eval_atom span env base in
           loop (Return (protected span (fun () -> Value.remove base label), continuation))
+      | Anf.Make_dict (supers, methods) ->
+          (* Methods are already values; supers only become [once_cell] thunks. *)
+          let supers =
+            Array.map
+              (fun super () -> call_value span (eval_atom span env super) Value.VUnit)
+              supers
+          in
+          let methods = Array.map (eval_atom span env) methods in
+          loop (Return (Value.make_dict supers methods, continuation))
+      | Anf.Make_rec_dict (self, captures, supers, methods) ->
+          (* Allocate the self scope, bind every cached capture to its own [once_cell]
+             without forcing it, build all member closures against the same scope, then
+             publish the flat dictionary. No member or capture body runs here. *)
+          let table = Hashtbl.create 8 in
+          let inner = { env with rec_vars = table :: env.rec_vars } in
+          let closure = function
+            | Anf.Fun (parameter, body) ->
+                Value.VNative (Closure { closure_env = inner; parameter; body })
+            | _ -> runtime_error span "recursive dictionary member is not a closure"
+          in
+          List.iter
+            (fun (slot, atom) ->
+              Hashtbl.replace table slot
+                (Value.once (fun () -> call_value span (closure atom) Value.VUnit))
+            )
+            captures;
+          let supers =
+            Array.of_list
+              (List.map (fun atom () -> call_value span (closure atom) Value.VUnit) supers)
+          in
+          let methods = Array.of_list (List.map closure methods) in
+          let dictionary = Value.make_dict supers methods in
+          Hashtbl.replace table self dictionary;
+          loop (Return (dictionary, continuation))
+      | Anf.Dict_super (dict, index) ->
+          let dictionary = eval_atom span env dict in
+          loop
+            (Return
+               (protected span (fun () -> Value.dict_super dictionary index), continuation)
+            )
+      | Anf.Dict_method (dict, index) ->
+          let dictionary = eval_atom span env dict in
+          loop
+            (Return
+               ( protected span (fun () -> Value.dict_method dictionary index),
+                 continuation
+               )
+            )
+      | Anf.Make_once atom ->
+          let fn = eval_atom span env atom in
+          let cell = Value.once (fun () -> call_value span fn Value.VUnit) in
+          loop (Return (cell, continuation))
+      | Anf.Force_once atom ->
+          let cell = eval_atom span env atom in
+          loop (Return (protected span (fun () -> Value.force_cell cell), continuation))
+      | Anf.Row_dict_empty -> loop (Return (Value.row_dict_empty, continuation))
+      | Anf.Row_dict_extend (label, field, tail) ->
+          let entry = eval_atom span env field in
+          let row = eval_atom span env tail in
+          loop
+            (Return
+               ( protected span (fun () -> Value.row_dict_extend label entry row),
+                 continuation
+               )
+            )
+      | Anf.Row_dict_super (dict, index) ->
+          let row = eval_atom span env dict in
+          loop
+            (Return
+               (protected span (fun () -> Value.row_dict_super index row), continuation)
+            )
+      | Anf.Row_dict_field (label, dict) ->
+          let row = eval_atom span env dict in
+          loop
+            (Return
+               (protected span (fun () -> Value.row_dict_field label row), continuation)
+            )
+      | Anf.Row_dict_rest (label, dict) ->
+          let row = eval_atom span env dict in
+          loop
+            (Return
+               (protected span (fun () -> Value.row_dict_rest label row), continuation)
+            )
       | Anf.Poly (label, payload) ->
           loop (Return (Value.poly label (eval_atom span env payload), continuation))
       | Anf.Inject (label, payload) ->
@@ -441,6 +738,8 @@ and loop = function
       | _ -> runtime_error span "value is not callable"
     )
 
+and call_value span fn argument = loop (Bounce (span, fn, argument, []))
+
 (* -------------------------------------------------------------------------- *)
 (* Modules and entry point                                                     *)
 (* -------------------------------------------------------------------------- *)
@@ -448,7 +747,7 @@ and loop = function
 let is_function_term (term : Anf.term) =
   match term.Anf.node with Anf.Return (Anf.Fun _) -> true | _ -> false
 
-let eval_top globals term = loop (Eval (term, empty_env globals, []))
+let eval_top globals slots term = loop (Eval (term, empty_env globals slots, []))
 
 let callable = function
   | Value.VFun1 _ | Value.VFun2 _ | Value.VFun3 _ | Value.VFun4 _ | Value.VFunN _ -> true
@@ -459,11 +758,16 @@ let callable = function
 
 let eval_modules ~entry ~print modules =
   let globals : (string * string, Value.value) Hashtbl.t = Hashtbl.create 128 in
-  let prims = primitives ~print in
+  let slots : (string * string, Value.value option ref) Hashtbl.t = Hashtbl.create 64 in
+  let entry_span = Span.initial entry in
+  let call fn argument = loop (Bounce (entry_span, fn, argument, [])) in
+  let prims = primitives ~print ~call in
   let bind_global global value = Hashtbl.replace globals global value in
-  let eval_and_bind (global, term) = bind_global global (eval_top globals term) in
+  let eval_term term = eval_top globals slots term in
+  let eval_and_bind (global, term) = bind_global global (eval_term term) in
   List.iter
     (fun (module_ : Anf.modul) ->
+      (* Primitive bindings are available before any dictionary is built. *)
       List.iter
         (fun (top : Anf.top) ->
           match top with
@@ -474,6 +778,35 @@ let eval_modules ~entry ~print modules =
                   runtime_error span
                     (Printf.sprintf "unknown runtime primitive %s" primitive)
             )
+          | Anf.Bindings _ | Anf.Dictionaries _ -> ()
+        )
+        module_.Anf.declarations;
+      (* Two-step initialization: allocate every slot first, then populate the slots
+         strictly in declaration order. Constructing a dictionary never forces one. *)
+      let dictionaries =
+        List.filter_map
+          (fun (top : Anf.top) ->
+            match top with Anf.Dictionaries entries -> Some entries | _ -> None
+          )
+          module_.Anf.declarations
+        |> List.concat
+      in
+      List.iter (fun (global, _) -> Hashtbl.replace slots global (ref None)) dictionaries;
+      List.iter
+        (fun (global, term) ->
+          let slot =
+            match Hashtbl.find_opt slots global with
+            | Some slot -> slot
+            | None -> runtime_error term.Anf.span "unallocated dictionary slot"
+          in
+          slot := Some (eval_term term)
+        )
+        dictionaries;
+      (* Ordinary values run only after the module's dictionary slots are populated. *)
+      List.iter
+        (fun (top : Anf.top) ->
+          match top with
+          | Anf.Builtin _ | Anf.Dictionaries _ -> ()
           | Anf.Bindings (recursive, bindings) ->
               if recursive then (
                 let functions, values =
@@ -487,7 +820,6 @@ let eval_modules ~entry ~print modules =
         module_.Anf.declarations
     )
     modules;
-  let entry_span = Span.initial entry in
   match Hashtbl.find_opt globals (entry, "main") with
   | None ->
       runtime_error entry_span

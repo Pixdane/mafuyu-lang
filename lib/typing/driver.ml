@@ -14,6 +14,19 @@ type lowering = {
   mutable modules : D.modul list;
 }
 
+type checked_method = { body : Typed_ast.expr; resolve : string list -> D.global option }
+type method_code = Explicit of checked_method | Default of D.global | Derived of int
+
+type checked_dictionary = {
+  global : D.global;
+  span : Span.t;
+  parameters : int list;
+  self : int;
+  supers : Evidence.t list;
+  methods : method_code list;
+  representation : Evidence.t option;
+}
+
 let make_lowering () =
   {
     scopes = Hashtbl.create 8;
@@ -268,12 +281,6 @@ let freeze_export span name typ =
   Types.freeze typ
 
 let register_nominals (lowering : lowering) name (headers : Kind.checked_headers) =
-  let rec arity n typ =
-    match Types.repr typ with
-    | Types.TForall (_, body) | Types.TQual (_, body) -> arity n body
-    | Types.TArrow (_, result) -> arity (n + 1) result
-    | _ -> n
-  in
   List.iter
     (fun (decl : Kind.declaration) ->
       match decl.entry with
@@ -282,12 +289,14 @@ let register_nominals (lowering : lowering) name (headers : Kind.checked_headers
           let layout = nominal.layout in
           let constructors =
             List.map
-              (fun (ctor, signature) ->
+              (fun (ctor, (signature : Kind.constructor)) ->
                 let qualified = name ^ "." ^ ctor in
+                let arity, source_arity = Infer.constructor_arities signature.scheme in
                 let runtime : D.constructor =
                   {
                     tag = Symbol.id (Symbol.intern qualified);
-                    arity = arity 0 signature.Kind.scheme;
+                    source_arity;
+                    arity;
                     name = qualified;
                     erased = layout = Kind.Newtype;
                   }
@@ -316,26 +325,348 @@ let import_global imports selected get =
       match get iface key with Some _ -> Some (owner, key) | None -> None
   )
 
-let lower_program (lowering : lowering) ~name ~headers ~program ~imports ~env
-    ~lookup_local_value ~typed_patterns ~groups ~recursive ~typed_values ~skipped_builtin
-    =
-  register_nominals lowering name headers;
-  let resolve_value =
-    local_or ~current:name
-      (fun key -> Option.map (fun _ -> (name, key)) (lookup_local_value key))
-      (import_global imports imports.values Module_iface.find_value)
+let default_key (trait : Trait_check.trait_info) index =
+  (trait.origin_module, Printf.sprintf "@default:%s:%d" trait.name index)
+
+let type_scope binders =
+  List.map
+    (fun (binder : Types.binder) -> (binder.binder_name, Types.TBound binder))
+    binders
+
+let prove_constraints solver ~span ~givens constraints =
+  let state = Solver.create solver in
+  let equations = ref [] in
+  let goals =
+    List.map (Solver.make_wanted ~span ~gadt_level:0 ~equations ~givens) constraints
   in
+  ignore (Solver.solve state ~final:true goals);
+  List.map
+    (fun goal ->
+      match !(Solver.slot goal) with
+      | Some evidence -> evidence
+      | None -> type_fail span "constraint solver did not produce a required dictionary"
+    )
+    goals
+
+let dictionary_arguments premises =
+  let rec collect ids givens = function
+    | [] -> (List.rev ids, List.rev givens)
+    | premise :: rest ->
+        if Evidence.is_zero_slot_constraint premise then
+          collect ids ((premise, Evidence.Ev_zero) :: givens) rest
+        else
+          let id = Evidence.fresh_var () in
+          collect (id :: ids)
+            ((premise, Evidence.Ev_force (Evidence.Ev_var id)) :: givens)
+            rest
+  in
+  collect [] [] premises
+
+let check_dictionaries ~(env : Infer.env) ~value_target ~traits ~explicit ~derived program
+    =
+  let source_traits = Hashtbl.create (List.length traits) in
+  let source_instances = Hashtbl.create (List.length explicit) in
+  List.iter
+    (fun (decl : C.decl) ->
+      match decl.node with
+      | C.D_trait (_, _, name, _, _, members) ->
+          Hashtbl.add source_traits (text name) members
+      | C.D_impl (_, _, _, _, members) ->
+          Hashtbl.add source_instances (Span.start_offset decl.span) members
+      | _ -> ()
+    )
+    program;
+  let check_body trait ~scope ~givens ~scheme expr =
+    let lexical_target path =
+      match path with
+      | [ member ] -> (
+          match Module_iface.find_trait_method trait member with
+          | Some (scheme, key) -> Some (scheme, (trait.Trait_check.origin_module, key))
+          | None -> value_target path
+        )
+      | _ -> value_target path
+    in
+    let lookup_value path = Option.map fst (lexical_target path) in
+    let body =
+      Infer.check_method { env with lookup_value } ~type_scope:scope ~givens ~scheme expr
+    in
+    { body; resolve = (fun path -> Option.map snd (lexical_target path)) }
+  in
+  let defaults =
+    List.concat_map
+      (fun (trait : Trait_check.trait_info) ->
+        let scope = type_scope trait.params in
+        let predicate = Types.application (Types.TCon trait.head) (List.map snd scope) in
+        let body_of name =
+          List.find_map
+            (fun (symbol, _, body) ->
+              if String.equal name (text symbol) then body else None
+            )
+            (Hashtbl.find source_traits trait.name)
+        in
+        List.mapi
+          (fun index (member : Trait_check.member) ->
+            Option.map
+              (fun expr ->
+                let self = Evidence.fresh_var () in
+                let givens = [ (Types.CPred predicate, Evidence.Ev_var self) ] in
+                let implementation =
+                  check_body trait ~scope ~givens ~scheme:member.member_signature expr
+                in
+                (default_key trait index, self, implementation)
+              )
+              (body_of member.member_name)
+          )
+          trait.members
+        |> List.filter_map Fun.id
+      )
+      traits
+  in
+  let dictionary (instance : Trait_check.instance_info) representation =
+    let global = Evidence.instance_key instance in
+    let span = instance.span in
+    let trait, arguments =
+      match Types.spine instance.head with
+      | Types.TCon head, arguments ->
+          ( Option.get (Trait_check.find_trait_by_stamp env.solver.traits head.stamp),
+            arguments
+          )
+      | _ -> assert false
+    in
+    let mapping =
+      List.map2
+        (fun (binder : Types.binder) argument -> (binder.binder_id, argument))
+        trait.params arguments
+    in
+    let parameters, givens = dictionary_arguments instance.premises in
+    let super_constraints = List.map (Types.subst_constraint mapping) trait.supers in
+    let without_self : Solver.env =
+      {
+        env.solver with
+        instances =
+          List.filter
+            (fun candidate -> Evidence.instance_key candidate <> global)
+            env.solver.instances;
+      }
+    in
+    let supers =
+      List.combine super_constraints
+        (prove_constraints without_self ~span ~givens super_constraints)
+      |> List.filter_map (fun (constraint_, evidence) ->
+          if Evidence.is_zero_slot_constraint constraint_ then None else Some evidence
+      )
+    in
+    let self = Evidence.fresh_var () in
+    let representation, methods =
+      match representation with
+      | Some constraint_ ->
+          let proof =
+            match prove_constraints env.solver ~span ~givens [ constraint_ ] with
+            | [ proof ] -> proof
+            | _ -> assert false
+          in
+          (Some proof, List.mapi (fun index _ -> Derived index) trait.members)
+      | None ->
+          let scope = type_scope instance.binders in
+          let givens = (Types.CPred instance.head, Evidence.Ev_var self) :: givens in
+          let bodies = Hashtbl.find source_instances (Span.start_offset span) in
+          let methods =
+            List.mapi
+              (fun index (member : Trait_check.member) ->
+                match
+                  List.find_opt
+                    (fun (symbol, _) -> String.equal member.member_name (text symbol))
+                    bodies
+                with
+                | Some (_, expr) ->
+                    let scheme = Types.subst mapping member.member_signature in
+                    Explicit (check_body trait ~scope ~givens ~scheme expr)
+                | None -> Default (default_key trait index)
+              )
+              trait.members
+          in
+          (None, methods)
+    in
+    { global; span; parameters; self; supers; methods; representation }
+  in
+  ( defaults,
+    List.map (fun instance -> dictionary instance None) explicit
+    @ List.map (fun (instance, goal) -> dictionary instance (Some goal)) derived
+  )
+
+let hoist_method_proofs available methods =
+  let captures = Hashtbl.create 8 in
+  let ordered = ref [] in
+  let capture proof =
+    match find captures proof with
+    | Some id -> id
+    | None ->
+        let id = Evidence.fresh_var () in
+        Hashtbl.add captures proof id;
+        ordered := (id, proof) :: !ordered;
+        id
+  in
+  let rewrite =
+    Evidence.hoist_calls ~available:(fun id -> List.mem_assoc id available) ~capture
+  in
+  List.iter
+    (fun method_ ->
+      Typed_ast.iter_evidence_slots
+        (fun slot -> slot := Option.map rewrite !slot)
+        method_.body
+    )
+    methods;
+  List.rev !ordered
+
+let assign_proof_captures first_local available proofs =
+  ( List.mapi (fun i (id, _) -> (id, first_local + i)) proofs @ available,
+    List.mapi (fun i (_, proof) -> (first_local + i, proof)) proofs
+  )
+
+let lower_dictionaries (context : Pattern.env) traits defaults dictionaries =
+  let lower_method ~min_local locals (method_ : checked_method) =
+    let scope module_ =
+      let scope = context.scope module_ in
+      if String.equal module_ context.current then
+        { scope with resolve_value = method_.resolve }
+      else scope
+    in
+    Pattern.lower_with_evidence ~min_local { context with scope } locals method_.body
+  in
+  let selectors =
+    List.concat_map
+      (fun (trait : Trait_check.trait_info) ->
+        List.mapi
+          (fun index (member : Trait_check.member) ->
+            let at = D.at member.member_span in
+            let value = at (D.Var (D.Local 0)) in
+            ( (trait.origin_module, Module_iface.method_key trait index),
+              at (D.Fun (0, at (D.Dict_method (value, index))))
+            )
+          )
+          trait.members
+      )
+      traits
+  in
+  let defaults =
+    List.map
+      (fun (global, self, implementation) ->
+        let span = implementation.body.span in
+        let at = D.at span in
+        let available = [ (self, 0) ] in
+        let proofs = hoist_method_proofs available [ implementation ] in
+        let locals, captures = assign_proof_captures 2 available proofs in
+        let min_local = 2 + List.length captures in
+        let lower_evidence = Pattern.lower_evidence ~min_local span available in
+        let body = lower_method ~min_local locals implementation in
+        let invoke = at (D.Apply (body, at (D.Var (D.Local 1)))) in
+        let forward = at (D.Fun (1, invoke)) in
+        let factory =
+          List.fold_right
+            (fun (local, proof) body ->
+              at (D.Let (local, at (D.Make_once (lower_evidence proof)), body))
+            )
+            captures forward
+        in
+        (global, at (D.Fun (0, factory)))
+      )
+      defaults
+  in
+  let dictionaries =
+    List.map
+      (fun dictionary ->
+        let at = D.at dictionary.span in
+        let local n = at (D.Var (D.Local n)) in
+        let global key = at (D.Var (D.Global key)) in
+        let parameters = List.mapi (fun i id -> (id, i)) dictionary.parameters in
+        let self_slot = List.length parameters in
+        let self = local self_slot in
+        let available = (dictionary.self, self_slot) :: parameters in
+        let explicit =
+          List.filter_map
+            (function Explicit method_ -> Some method_ | _ -> None)
+            dictionary.methods
+        in
+        let proofs = hoist_method_proofs available explicit in
+        let locals, proof_captures =
+          assign_proof_captures (self_slot + 1) available proofs
+        in
+        let next = ref (self_slot + 1 + List.length proof_captures) in
+        let reserve () =
+          let slot = !next in
+          incr next;
+          slot
+        in
+        let planned_methods =
+          List.map
+            (function
+              | Explicit method_ -> `Explicit method_
+              | Default key -> `Default (reserve (), key)
+              | Derived index -> `Derived index
+              )
+            dictionary.methods
+        in
+        let representation =
+          Option.map (fun proof -> (reserve (), proof)) dictionary.representation
+        in
+        let argument_slot = reserve () in
+        let min_local = !next in
+        let force slot = at (D.Force_once (local slot)) in
+        let lower_premise =
+          Pattern.lower_evidence ~min_local dictionary.span parameters
+        in
+        let lower_capture = Pattern.lower_evidence ~min_local dictionary.span available in
+        let methods =
+          List.map
+            (fun implementation ->
+              let fn =
+                match implementation with
+                | `Explicit method_ -> lower_method ~min_local locals method_
+                | `Default (slot, _) -> force slot
+                | `Derived index ->
+                    at (D.Dict_method (force (fst (Option.get representation)), index))
+              in
+              at (D.Fun (argument_slot, at (D.Apply (fn, local argument_slot))))
+            )
+            planned_methods
+        in
+        let supers = List.map lower_premise dictionary.supers in
+        let captures =
+          List.map (fun (slot, proof) -> (slot, lower_capture proof)) proof_captures
+          @ List.filter_map
+              (function
+                | `Default (slot, key) -> Some (slot, at (D.Apply (global key, self)))
+                | _ -> None
+                )
+              planned_methods
+          @
+          match representation with
+          | None -> []
+          | Some (slot, proof) -> [ (slot, lower_premise proof) ]
+        in
+        let make = at (D.Make_rec_dict (self_slot, captures, supers, methods)) in
+        let factory =
+          List.fold_right
+            (fun (_, parameter) body -> at (D.Fun (parameter, body)))
+            parameters make
+        in
+        (dictionary.global, factory)
+      )
+      dictionaries
+  in
+  ( match selectors @ defaults with
+    | [] -> []
+    | wrappers -> [ D.Bindings (false, wrappers) ]
+    )
+  @ match dictionaries with [] -> [] | _ -> [ D.Dictionaries dictionaries ]
+
+let lower_program (lowering : lowering) ~name ~headers ~program ~imports ~env
+    ~value_target ~typed_patterns ~groups ~recursive ~typed_values ~skipped_builtin
+    ~traits ~defaults ~dictionaries =
+  register_nominals lowering name headers;
   let scope : Pattern.scope =
     {
-      resolve_value =
-        (function
-        | [ "Ref"; (("new" | "get" | "set") as op) ] as path -> (
-            match resolve_value path with
-            | Some _ as found -> found
-            | None -> Some ("Core", "ref_" ^ op)
-          )
-        | path -> resolve_value path
-        );
+      resolve_value = (fun path -> Option.map snd (value_target path));
       resolve_constructor =
         (function
         | ([ ctor ] | [ _; ctor ]) as path -> (
@@ -396,6 +727,7 @@ let lower_program (lowering : lowering) ~name ~headers ~program ~imports ~env
   in
   let declarations =
     builtins
+    @ lower_dictionaries context traits defaults dictionaries
     @ List.map
         (fun group ->
           D.Bindings
@@ -410,7 +742,13 @@ let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
   let imports = imports ~interfaces program in
   let import_kind = lookup_import imports imports.kinds Module_iface.find_kind in
   let import_type = lookup_import imports imports.types Module_iface.find_type in
-  let import_value = lookup_import imports imports.values Module_iface.find_value in
+  let import_value =
+    lookup_import_with imports imports.values (fun owner key iface ->
+        Option.map
+          (fun (scheme, runtime) -> (scheme, (owner, runtime)))
+          (Module_iface.find_value_target iface key)
+    )
+  in
   let import_constructor =
     lookup_import imports imports.constructors Module_iface.find_constructor
   in
@@ -420,7 +758,7 @@ let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
       ~imports:{ Kind.lookup_kind = import_kind; lookup_type = import_type }
       program
   in
-  let traits, instances =
+  let traits, explicit =
     Trait_check.check ~module_name:name ~env:headers.env ~types:headers.types ~is_root
       ~prior_traits ~prior_instances program
   in
@@ -471,6 +809,17 @@ let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
       List.iter (fun (_, entry) -> add_newtype entry) (Module_iface.types iface)
     )
     imports.qualified;
+  let lookup_newtype = find newtypes in
+  let derived =
+    Deriving.generate ~module_name:name ~is_root ~env:headers.env ~types:headers.types
+      ~traits:all_traits
+      ~instances:(List.rev_append explicit prior_instances)
+      ~lookup_newtype program
+  in
+  let instances = explicit @ List.map fst derived in
+  let solver : Solver.env =
+    { traits = all_traits; instances = instances @ prior_instances; lookup_newtype }
+  in
   let constructors = Hashtbl.create 16 in
   let records =
     List.filter_map
@@ -510,8 +859,48 @@ let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
   let default_local_constructor =
     local_or ~current:name (find constructors) import_constructor
   in
+  let methods = Module_iface.unqualified_methods traits in
+  let local_value_target key =
+    match lookup_local_value key with
+    | Some scheme -> Some (scheme, (name, key))
+    | None ->
+        Option.map
+          (fun (scheme, runtime) -> (scheme, (name, runtime)))
+          (Names.find_opt key methods)
+  in
+  let ordinary_value_target = local_or ~current:name local_value_target import_value in
+  let qualified_method path =
+    match List.rev path with
+    | member :: (_ :: _ as qualifier) -> (
+        match headers.env.lookup_type (List.rev qualifier) with
+        | Some (Kind.Nominal nominal) -> (
+            match Trait_check.find_trait_by_stamp all_traits nominal.info.stamp with
+            | Some trait ->
+                Option.map
+                  (fun (scheme, key) -> (scheme, (trait.origin_module, key)))
+                  (Module_iface.find_trait_method trait member)
+            | None -> None
+          )
+        | _ -> None
+      )
+    | _ -> None
+  in
+  let value_target path =
+    match ordinary_value_target path with
+    | Some _ as found -> found
+    | None -> (
+        match qualified_method path with
+        | Some _ as found -> found
+        | None -> (
+            match path with
+            | [ "Ref"; (("new" | "get" | "set") as primitive) ] ->
+                let key = "ref_" ^ primitive in
+                if is_stdlib then local_value_target key else import_value [ "Core"; key ]
+            | _ -> None
+          )
+      )
+  in
   let env : Infer.env =
-    let lookup_value = local_or ~current:name lookup_local_value import_value in
     let lookup_constructor = function
       | [ "List"; (("Nil" | "Cons") as ctor) ] as path -> (
           match default_local_constructor path with
@@ -522,16 +911,7 @@ let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
         )
       | path -> default_local_constructor path
     in
-    let lookup_value = function
-      | [ "Ref"; (("new" | "get" | "set") as primitive) ] as path -> (
-          match lookup_value path with
-          | Some _ as result -> result
-          | None ->
-              let key = "ref_" ^ primitive in
-              if is_stdlib then lookup_local_value key else import_value [ "Core"; key ]
-        )
-      | path -> lookup_value path
-    in
+    let lookup_value path = Option.map fst (value_target path) in
     {
       current_module = name;
       kinds = headers.env;
@@ -539,7 +919,8 @@ let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
       lookup_constructor;
       lookup_pattern = local_or ~current:name (find patterns) import_pattern;
       records = records @ imported_records;
-      lookup_newtype = find newtypes;
+      lookup_newtype;
+      solver;
       validate_signature;
     }
   in
@@ -620,6 +1001,9 @@ let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
   in
   let groups = Scc.groups adjacent definitions_order in
   List.iter check_group groups;
+  let defaults, dictionaries =
+    check_dictionaries ~env ~value_target ~traits ~explicit ~derived program
+  in
   let exported_values = ref Names.empty in
   let export name span scheme =
     exported_values := Names.add name (freeze_export span name scheme) !exported_values
@@ -660,8 +1044,9 @@ let check_program ~lowering ~name ~is_stdlib ~is_root ~interfaces ~prior_traits
   in
   Option.iter
     (fun lowering ->
-      lower_program lowering ~name ~headers ~program ~imports ~env ~lookup_local_value
-        ~typed_patterns ~groups ~recursive ~typed_values ~skipped_builtin
+      lower_program lowering ~name ~headers ~program ~imports ~env ~value_target
+        ~typed_patterns ~groups ~recursive ~typed_values ~skipped_builtin ~traits
+        ~defaults ~dictionaries
     )
     lowering;
   { name; iface; typed }
@@ -757,6 +1142,7 @@ let check_sources_with ?root ~lowering sources =
   | Infer.Error error
   | Pattern.Error error
   | Trait_check.Error error
+  | Solver.Error error
   ->
     Error (with_source by_file error)
 

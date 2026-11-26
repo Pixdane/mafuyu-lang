@@ -18,6 +18,8 @@ type env = {
   lookup_newtype : int -> (Types.binder list * Types.t) option;
       (** Visible constructor axioms only: a [newtype] stamp maps to its parameters and
           underlying representation when the constructor is in the current scope. *)
+  solver : Solver.env;
+      (** Trait and instance tables consumed by the constraint solver. *)
   validate_signature : Span.t -> Types.t -> unit;
       (** Driver-provided trait declaration check for resolved annotations and prepared
           binding signatures. *)
@@ -60,24 +62,19 @@ type deferred_item = {
   span : Span.t;
 }
 
-type coercion_goal = {
-  goal_left : Types.t;
-  goal_right : Types.t;
-  goal_assumptions : (Types.t * Types.t) list;
-  goal_equations : (int * Types.t) list ref;
-  goal_span : Span.t;
-}
-(** A wanted [Coercible] pair. Goals are scoped: they remember the local evidence and the
-    GADT branch equations that were active when the value was instantiated, and are solved
-    only after branch-local unification has reached its fixed point. *)
-
 type state = {
   mutable level : int;
   mutable lock : int;
   mutable deferred : deferred_item list;
-  mutable deferred_coercions : coercion_goal list;
-  mutable assumptions : (Types.t * Types.t) list;
+  solver : Solver.state;
+  mutable wanted : Solver.wanted list;
+  mutable givens : (Types.constraint_ * Evidence.t) list;
 }
+(** Wanted constraints are solved per declaration. [wanted] keeps the pending items in
+    creation order; [givens] is the current lexical evidence scope (signature parameters,
+    instance premises and GADT-sealed dictionaries). Both are captured by
+    {!Solver.make_wanted} at the instantiation site, so leaving a branch cannot invalidate
+    a deferred goal. *)
 
 type ctx = {
   env : env;
@@ -224,95 +221,43 @@ let show_constraint = Types.show_constraint
 let peel_leading = Types.peel
 let qualify = Types.qualify
 
-(** [Coercible a b] predicates are recognised by the Core constructor identity, never by
-    spelling alone (a user module may not shadow the builtin). *)
-let coercible_atom _ctx predicate =
-  let head, arguments = Types.spine predicate in
-  match (Types.repr head, arguments) with
-  | Types.TCon constructor, [ left; right ] when Types.is_core "Coercible" constructor ->
-      Some (left, right)
-  | _ -> None
+(** Lexical evidence scope. Signature parameters and GADT-sealed dictionaries are valid
+    only for the current branch or checked body, so the caller restores the outer scope
+    after the body has been typed. Pending goals copied the scope when they were created,
+    which keeps a deferred proof valid across the restore. *)
+let with_given_scope ctx f =
+  let saved = ctx.st.givens in
+  Fun.protect ~finally:(fun () -> ctx.st.givens <- saved) f
 
-let coercible_pairs ctx constraints =
-  List.filter_map
-    (fun constraint_ ->
-      match constraint_ with
-      | Types.CPred predicate -> coercible_atom ctx predicate
-      | _ -> None
-    )
-    constraints
+let add_given ctx constraint_ evidence =
+  ctx.st.givens <- (constraint_, evidence) :: ctx.st.givens
 
-let add_coercible_assumptions ctx constraints =
-  List.iter
-    (fun pair -> ctx.st.assumptions <- pair :: ctx.st.assumptions)
-    (coercible_pairs ctx constraints)
+(** [Coercible], [Persist], [CLacks] and zero-slot [RowFields] proofs are erased at
+    compile time; only the remaining constraints receive a runtime dictionary slot. *)
+let nonzero_slot constraint_ = not (Evidence.is_zero_slot_constraint constraint_)
 
-(** Local evidence from signatures and GADT constructor patterns is valid only for the
-    current branch or checked body. Goals copy it, so restoring the outer scope cannot
-    invalidate a deferred proof. *)
-let with_assumption_scope ctx f =
-  let saved = ctx.st.assumptions in
-  Fun.protect ~finally:(fun () -> ctx.st.assumptions <- saved) f
-
-(** Normalise a type through the active GADT equations, on every side of a [Coercible]
-    goal. [Coercible.solve] never sees a branch refinement as an opaque skolem. *)
-let rec normalize_equations equations typ =
-  let typ = Types.repr typ in
-  match typ with
-  | Types.TSkolem (binder, _) as rigid -> (
-      match List.assoc_opt binder.Types.binder_id !equations with
-      | Some refined -> normalize_equations equations refined
-      | None -> rigid
-    )
-  | Types.TVar _ | Types.TBound _ | Types.TCon _ | Types.TRow_empty -> typ
-  | Types.TApp (head, argument) ->
-      Types.TApp
-        (normalize_equations equations head, normalize_equations equations argument)
-  | Types.TArrow (domain, codomain) ->
-      Types.TArrow
-        (normalize_equations equations domain, normalize_equations equations codomain)
-  | Types.TTuple elements ->
-      Types.TTuple (List.map (normalize_equations equations) elements)
-  | Types.TForall (binders, body) ->
-      Types.TForall (binders, normalize_equations equations body)
-  | Types.TQual (constraints, body) ->
-      Types.TQual
-        ( List.map (map_constraint_types (normalize_equations equations)) constraints,
-          normalize_equations equations body
-        )
-  | Types.TRow_extend (label, field, rest) ->
-      Types.TRow_extend
-        (label, normalize_equations equations field, normalize_equations equations rest)
+(** Enqueue one wanted proof obligation. The returned slot is filled by the solver and is
+    only meaningful for non-zero-slot constraints. *)
+let enqueue_constraint ctx ~span constraint_ =
+  let wanted =
+    Solver.make_wanted ~span ~gadt_level:ctx.st.lock ~equations:ctx.equations
+      ~givens:ctx.st.givens constraint_
+  in
+  ctx.st.wanted <- wanted :: ctx.st.wanted;
+  (constraint_, Solver.slot wanted)
 
 let wanted_constraints ctx ~span constraints =
-  List.iter
-    (fun constraint_ ->
-      match constraint_ with
-      | Types.CPred predicate -> (
-          match coercible_atom ctx predicate with
-          | Some (left, right) ->
-              ctx.st.deferred_coercions <-
-                {
-                  goal_left = left;
-                  goal_right = right;
-                  goal_assumptions = ctx.st.assumptions;
-                  goal_equations = ctx.equations;
-                  goal_span = span;
-                }
-                :: ctx.st.deferred_coercions
-          | None ->
-              error span "constraint %s requires the Phase 2b solver"
-                (show_constraint constraint_)
-        )
-      | _ ->
-          error span "constraint %s requires the Phase 2b solver"
-            (show_constraint constraint_)
-    )
-    constraints
+  List.map (enqueue_constraint ctx ~span) constraints
 
-(** Instantiate a scheme for a use site. Unlike {!Types.instantiate}, this also peels
-    qualifications interleaved with quantifiers: the quantified variables are freshly
-    instantiated and every wanted constraint is enqueued as a scoped proof obligation. *)
+let evidence_apply span slots expr typ =
+  match slots with
+  | [] -> expr
+  | slots -> Typed_ast.at span typ (Typed_ast.E_evidence_apply (expr, slots))
+
+(** Instantiate a scheme for a use site. The quantified variables are freshly
+    instantiated, and every constraint becomes a wanted goal whose evidence slot must be
+    applied to the value expression by the caller via {!evidence_apply}. Only non-zero
+    slot constraints appear in the returned list, in declaration order. *)
 let instantiate_use ctx ~span typ =
   let binders, constraints, body = peel_leading typ in
   let mapping =
@@ -324,8 +269,52 @@ let instantiate_use ctx ~span typ =
   in
   let body = if mapping = [] then body else Types.subst mapping body in
   let constraints = List.map (Types.subst_constraint mapping) constraints in
-  wanted_constraints ctx ~span constraints;
-  body
+  let slots =
+    List.filter_map
+      (fun (constraint_, slot) -> if nonzero_slot constraint_ then Some slot else None)
+      (wanted_constraints ctx ~span constraints)
+  in
+  (body, slots)
+
+(** Physical runtime arity and surface arity of a constructor scheme. Sealed dictionary
+    evidence occupies one leading payload slot per non-zero-slot constraint; zero-slot
+    proofs are erased and therefore never change the runtime layout. *)
+let constructor_arities scheme =
+  let _binders, constraints, body = peel_leading scheme in
+  let rec arrows count typ =
+    match Types.repr typ with
+    | Types.TArrow (_, codomain) -> arrows (count + 1) codomain
+    | _ -> count
+  in
+  let source = arrows 0 body in
+  let slots =
+    List.fold_left
+      (fun count constraint_ ->
+        if Evidence.is_zero_slot_constraint constraint_ then count else count + 1
+      )
+      0 constraints
+  in
+  (source + slots, source)
+
+(** Instantiate a polymorphic type without generating proof obligations: used when two
+    types are merely compared and the expression has already been dictionary-abstracted.
+*)
+let instantiate_type ctx typ =
+  let binders, _constraints, body = peel_leading typ in
+  let mapping =
+    List.map
+      (fun binder ->
+        (binder.Types.binder_id, Types.fresh ~level:ctx.st.level binder.Types.binder_kind)
+      )
+      binders
+  in
+  if mapping = [] then body else Types.subst mapping body
+
+(** Instantiate the type of an expression that is being used as a value: instantiate its
+    leading quantifiers, enqueue the corresponding dictionaries and apply them. *)
+let use_expr ctx ~span (expression : Typed_ast.expr) =
+  let body, slots = instantiate_use ctx ~span expression.Typed_ast.typ in
+  (body, evidence_apply span slots expression body)
 
 (** Free metavariables that occur inside constraints: an expansive binding may not
     generalise them, because the proof obligation would silently become a scheme promise.
@@ -556,8 +545,9 @@ let mono_type ~level ~protected ty =
     (Types.free_vars ty);
   ty
 
-(* Deferred implications and wanted coercions may still constrain these cells. Do not
-   close them over a local scheme or lower them below the lock that will retry them. *)
+(* Deferred implications and pending proof obligations may still constrain these cells.
+   Do not close them over a local scheme or lower them below the lock that will retry
+   them. *)
 let protected_metas (st : state) =
   let ids = Hashtbl.create 16 in
   let protect typ =
@@ -571,24 +561,8 @@ let protected_metas (st : state) =
     )
     st.deferred;
   List.iter
-    (fun (goal : coercion_goal) ->
-      protect goal.goal_left;
-      protect goal.goal_right;
-      List.iter
-        (fun (left, right) ->
-          protect left;
-          protect right
-        )
-        goal.goal_assumptions;
-      List.iter (fun (_, typ) -> protect typ) !(goal.goal_equations)
-    )
-    st.deferred_coercions;
-  List.iter
-    (fun (left, right) ->
-      protect left;
-      protect right
-    )
-    st.assumptions;
+    (fun wanted -> Types.iter_constraint_types protect (Solver.wanted_constraint wanted))
+    st.wanted;
   Hashtbl.mem ids
 
 (* ------------------------------------------------------------------ *)
@@ -758,54 +732,18 @@ let resolve_deferred ctx =
   in
   loop ()
 
-(** Turn a pending goal into a solver call. Both sides and every captured local assumption
-    are normalised through the branch equations first, so a GADT refinement is never
-    treated as an opaque rigid constant. *)
-let solve_coercion_goal ctx (goal : coercion_goal) =
-  let normalize = normalize_equations goal.goal_equations in
-  let env : Coercible.env =
-    {
-      lookup_newtype = ctx.env.lookup_newtype;
-      local_assumptions =
-        List.map
-          (fun (left, right) -> (normalize left, normalize right))
-          goal.goal_assumptions;
-      max_depth = 64;
-    }
-  in
-  Coercible.solve env (normalize goal.goal_left) (normalize goal.goal_right)
-
-(** Discharge every wanted coercion after the enclosing unification has settled. A
-    [Refuted] answer is final; [Blocked] survives a non-final boundary so that an outer
-    expected type can still determine the metavariables. *)
-let resolve_coercions ctx ~final =
-  let goals = List.rev ctx.st.deferred_coercions in
-  ctx.st.deferred_coercions <- [];
-  let blocked =
-    List.filter
-      (fun goal ->
-        match solve_coercion_goal ctx goal with
-        | Coercible.Proved -> false
-        | Coercible.Refuted message ->
-            error goal.goal_span "cannot prove Coercible %s %s: %s"
-              (Types.show goal.goal_left) (Types.show goal.goal_right) message
-        | Coercible.Blocked -> true
-      )
-      goals
-  in
-  ctx.st.deferred_coercions <- List.rev blocked;
-  match (final, blocked) with
-  | false, _ | true, [] -> ()
-  | true, goal :: _ ->
-      error goal.goal_span
-        "cannot resolve Coercible %s %s: an outer metavariable is still undetermined"
-        (Types.show goal.goal_left) (Types.show goal.goal_right)
+(** Discharge the pending proof obligations after the enclosing unification has settled. A
+    non-final boundary keeps blocked goals for an outer expected type to determine; the
+    final boundary reports the solver's deterministic diagnostic. *)
+let solve_wanted ctx ~final =
+  let pending = Solver.solve ctx.st.solver ~final (List.rev ctx.st.wanted) in
+  ctx.st.wanted <- List.rev pending
 
 (** Fixed-point settling: branch equalities may bind the metavariables that had blocked a
-    coercion, so the equalities must be retried before the goals are inspected. *)
+    goal, so the equalities must be retried before the proofs are inspected. *)
 let settle ctx ~final =
   resolve_deferred ctx;
-  resolve_coercions ctx ~final
+  solve_wanted ctx ~final
 
 (* ------------------------------------------------------------------ *)
 (* Kind / signature resolution                                         *)
@@ -1222,14 +1160,43 @@ let rec check_pattern_node ctx (pattern : Core_ast.pattern) expected =
       match lookup_constructor_opt ctx qname with
       | Some constructor ->
           let constraints, scheme, refining = constructor_pattern_parts ctx constructor in
-          if ctx.checking_synonym then
-            wanted_constraints ctx ~span:pattern.span constraints
-          else add_coercible_assumptions ctx constraints;
+          let sealed =
+            if ctx.checking_synonym then begin
+              ( match constraints with
+              | [] -> ()
+              | constraint_ :: _ ->
+                  error pattern.span
+                    "a constrained constructor cannot appear in a pattern synonym: %s"
+                    (show_constraint constraint_)
+              );
+              []
+            end
+            else
+              List.filter_map
+                (fun constraint_ ->
+                  if Evidence.is_zero_slot_constraint constraint_ then begin
+                    add_given ctx constraint_ Evidence.Ev_zero;
+                    None
+                  end
+                  else begin
+                    let id = Evidence.fresh_var () in
+                    add_given ctx constraint_ (Evidence.Ev_var id);
+                    Some id
+                  end
+                )
+                constraints
+          in
           let result, pairs = constructor_arguments pattern.span scheme patterns in
           if refining then unify_refining ctx ~span:pattern.span result expected
           else unify_at ctx ~span:pattern.span result expected;
           let typed, bindings = check_pattern_pairs ctx pairs in
-          (at expected (Typed_ast.P_con (qname, typed)), bindings)
+          let typed = at expected (Typed_ast.P_con (qname, typed)) in
+          let typed =
+            match sealed with
+            | [] -> typed
+            | ids -> at expected (Typed_ast.P_evidence (ids, typed))
+          in
+          (typed, bindings)
       | None -> (
           match lookup_pattern_opt ctx qname with
           | Some entry ->
@@ -1439,7 +1406,8 @@ let rec infer_expr ctx (expr : Core_ast.expr) : Typed_ast.expr =
   match expr.node with
   | Core_ast.E_var qname ->
       let scheme = lookup_value ctx expr.span qname in
-      at (instantiate_use ctx ~span:expr.span scheme) (Typed_ast.E_var qname)
+      let body, slots = instantiate_use ctx ~span:expr.span scheme in
+      evidence_apply expr.span slots (at body (Typed_ast.E_var qname)) body
   | Core_ast.E_con qname ->
       let scheme =
         match lookup_constructor_opt ctx qname with
@@ -1452,7 +1420,8 @@ let rec infer_expr ctx (expr : Core_ast.expr) : Typed_ast.expr =
                   (qname_string (qname_path qname))
           )
       in
-      at (instantiate_use ctx ~span:expr.span scheme) (Typed_ast.E_con qname)
+      let body, slots = instantiate_use ctx ~span:expr.span scheme in
+      evidence_apply expr.span slots (at body (Typed_ast.E_con qname)) body
   | Core_ast.E_literal literal ->
       at (literal_ty ctx expr.span literal) (Typed_ast.E_literal literal)
   | Core_ast.E_variant name ->
@@ -1544,9 +1513,7 @@ let rec infer_expr ctx (expr : Core_ast.expr) : Typed_ast.expr =
       at typ (Typed_ast.E_apply (tag, payload))
   | Core_ast.E_apply (function_, argument) ->
       let function' = infer_expr ctx function_ in
-      let function_ty =
-        instantiate_use ctx ~span:function_.Core_ast.span function'.Typed_ast.typ
-      in
+      let function_ty, function' = use_expr ctx ~span:function_.Core_ast.span function' in
       let domain, codomain =
         match top ctx function_ty with
         | Types.TArrow (domain, codomain) -> (domain, codomain)
@@ -1675,7 +1642,8 @@ and check_expr ctx (expr : Core_ast.expr) expected : Typed_ast.expr =
       | Core_ast.E_annot (inner, annotation) ->
           let ty = resolve_type ctx annotation in
           let inner' = check_scheme ctx inner ty in
-          unify_at ctx ~span:expr.span (instantiate_use ctx ~span:expr.span ty) expected;
+          let body, inner' = use_expr ctx ~span:expr.span inner' in
+          unify_at ctx ~span:expr.span body expected;
           at expected (Typed_ast.E_annot (inner', annotation))
       | Core_ast.E_neg inner ->
           if is_prim_ty ctx "Float" (top ctx expected) then
@@ -1691,9 +1659,8 @@ and check_expr ctx (expr : Core_ast.expr) expected : Typed_ast.expr =
 
 and infer_and_unify ctx expr expected =
   let typed = infer_expr ctx expr in
-  unify_at ctx ~span:expr.span
-    (instantiate_use ctx ~span:expr.span typed.Typed_ast.typ)
-    expected;
+  let body, typed = use_expr ctx ~span:expr.span typed in
+  unify_at ctx ~span:expr.span body expected;
   { typed with Typed_ast.typ = expected }
 
 and check_scheme ctx (expr : Core_ast.expr) scheme =
@@ -1737,15 +1704,44 @@ and check_scheme ctx (expr : Core_ast.expr) scheme =
     let constraints' = List.map (Types.subst_constraint mapping) constraints in
     let inner_ctx = { ctx with type_scope = scope @ ctx.type_scope } in
     let typed =
-      with_assumption_scope ctx (fun () ->
-          if expansive then wanted_constraints inner_ctx ~span:expr.span constraints'
-          else add_coercible_assumptions inner_ctx constraints';
-          check_expr inner_ctx expr body'
-      )
+      if expansive then begin
+        ( match List.find_opt nonzero_slot constraints' with
+        | Some constraint_ ->
+            error expr.span
+              "value restriction: an expansive expression cannot be given a constrained \
+               type that needs a runtime dictionary: %s"
+              (show_constraint constraint_)
+        | None -> ()
+        );
+        ignore (wanted_constraints inner_ctx ~span:expr.span constraints');
+        check_expr inner_ctx expr body'
+      end
+      else begin
+        let evidence_ids, givens =
+          List.fold_right
+            (fun constraint_ (ids, givens) ->
+              if Evidence.is_zero_slot_constraint constraint_ then
+                (ids, (constraint_, Evidence.Ev_zero) :: givens)
+              else
+                let id = Evidence.fresh_var () in
+                (id :: ids, (constraint_, Evidence.Ev_var id) :: givens)
+            )
+            constraints' ([], [])
+        in
+        let typed =
+          with_given_scope ctx (fun () ->
+              ctx.st.givens <- givens @ ctx.st.givens;
+              check_expr inner_ctx expr body'
+          )
+        in
+        match evidence_ids with
+        | [] -> typed
+        | ids -> Typed_ast.at expr.span scheme (Typed_ast.E_evidence_fun (ids, typed))
+      end
     in
     ctx.st.level <- saved_level;
     ctx.st.lock <- saved_lock;
-    resolve_coercions ctx ~final:false;
+    solve_wanted ctx ~final:false;
     { typed with Typed_ast.typ = scheme }
   end
 
@@ -1787,7 +1783,7 @@ and function_parts ctx pattern body domain expected =
     let checked = check_arm ctx arm domain ~expected in
     (checked.Typed_ast.arm_pattern, checked.Typed_ast.arm_body)
   else
-    with_assumption_scope ctx (fun () ->
+    with_given_scope ctx (fun () ->
         let pattern, bindings = check_pattern_node ctx pattern domain in
         let ctx = with_locals ctx bindings in
         let body =
@@ -1795,7 +1791,7 @@ and function_parts ctx pattern body domain expected =
           | Some typ -> check_expr ctx body typ
           | None -> infer_expr ctx body
         in
-        resolve_coercions ctx ~final:false;
+        solve_wanted ctx ~final:false;
         (pattern, body)
     )
 
@@ -1819,9 +1815,9 @@ and introduce_arm_vars ctx qvars =
     ({ ctx with type_scope = scope @ ctx.type_scope }, scope)
 
 and check_arm ctx (arm : Core_ast.arm) scrutinee_ty ~expected =
-  let saved_assumptions = ctx.st.assumptions in
+  let saved_givens = ctx.st.givens in
   Fun.protect
-    ~finally:(fun () -> ctx.st.assumptions <- saved_assumptions)
+    ~finally:(fun () -> ctx.st.givens <- saved_givens)
     (fun () ->
       let refining = pattern_refines ctx arm.arm_pattern || arm.arm_vars <> [] in
       let saved_level = ctx.st.level and saved_lock = ctx.st.lock in
@@ -1877,7 +1873,7 @@ and check_arm ctx (arm : Core_ast.arm) scrutinee_ty ~expected =
         Option.iter
           (fun ty -> unify_at ctx ~span:arm.arm_body.span ty body.Typed_ast.typ)
           expected;
-      resolve_coercions ctx ~final:false;
+      solve_wanted ctx ~final:false;
       { Typed_ast.arm_vars = arm.arm_vars; arm_pattern = pattern'; arm_body = body }
     )
 
@@ -1916,7 +1912,7 @@ and infer_let_group ctx (group : Core_ast.let_group) =
         group.bindings modes
     in
     ctx.st.level <- outer;
-    resolve_coercions ctx ~final:false;
+    solve_wanted ctx ~final:false;
     let bindings =
       List.map2
         (fun binding (mode, value) ->
@@ -1955,7 +1951,7 @@ and infer_let_group ctx (group : Core_ast.let_group) =
           let mode = prepare_mode ctx_acc ~recursive:false ~signature:None ~binding in
           let value = check_mode ctx_acc binding.Core_ast.bind_value mode in
           ctx.st.level <- outer;
-          resolve_coercions ctx_acc ~final:false;
+          solve_wanted ctx_acc ~final:false;
           let expansive = not (nonexpansive binding.Core_ast.bind_value) in
           let scheme =
             mode_scheme ctx_acc ~level:outer ~expansive ~mono:ctx_acc.mono_local value
@@ -1987,7 +1983,15 @@ and infer_let_group ctx (group : Core_ast.let_group) =
 let make_context env =
   {
     env;
-    st = { level = 0; lock = 0; deferred = []; deferred_coercions = []; assumptions = [] };
+    st =
+      {
+        level = 0;
+        lock = 0;
+        deferred = [];
+        solver = Solver.create env.solver;
+        wanted = [];
+        givens = [];
+      };
     locals = [];
     module_bindings = [];
     type_scope = [];
@@ -1995,6 +1999,41 @@ let make_context env =
     mono_local = false;
     checking_synonym = false;
   }
+
+(** Check one instance or default method body. [givens] are the instance premises plus the
+    dictionary under construction; [scheme] is the member's full polymorphic type and its
+    leading [forall]/[where] binders become method evidence parameters. Free rigid
+    instance/trait parameters are supplied as [type_scope] so annotations in the body can
+    mention them. The solver is finalised for this body: any unprovable or stuck method
+    constraint is an error. *)
+let check_method env ?(type_scope = []) ~givens ~scheme expr =
+  let ctx = make_context env in
+  ctx.st.level <- 1;
+  (* Free binders from the contract/instance header are rigid at this check's level,
+     not uninstantiated scheme binders. The same skolem must occur in the method
+     domain, the annotation scope and its local dictionary assumptions. *)
+  let type_scope, mapping =
+    List.fold_right
+      (fun (name, typ) (scope, mapping) ->
+        match Types.repr typ with
+        | Types.TBound binder ->
+            let fresh = Types.fresh_binder ~name binder.binder_kind in
+            let skolem = Types.TSkolem (fresh, ctx.st.level) in
+            ((name, skolem) :: scope, (binder.binder_id, skolem) :: mapping)
+        | _ -> ((name, typ) :: scope, mapping)
+      )
+      type_scope ([], [])
+  in
+  ctx.st.givens <-
+    List.map
+      (fun (constraint_, evidence) ->
+        (Types.subst_constraint mapping constraint_, evidence)
+      )
+      givens;
+  let ctx = { ctx with type_scope } in
+  let typed = check_scheme ctx expr (Types.subst mapping scheme) in
+  settle ctx ~final:true;
+  typed
 
 let typed_binding (input : binding_input) value scheme =
   {
@@ -2091,7 +2130,7 @@ let check_pattern env span params result result_rhs =
         let scheme = resolve_signature ctx typ in
         let binders, constraints, body = peel_leading scheme in
         if constraints <> [] then
-          error typ.span "qualified pattern declarations are not supported in Phase 2a";
+          error typ.span "qualified pattern declarations cannot carry dictionary evidence";
         let scope =
           List.map (fun binder -> (binder.Types.binder_name, Types.TBound binder)) binders
         in

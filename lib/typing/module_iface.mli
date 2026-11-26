@@ -14,6 +14,16 @@ val create :
 val find_kind : t -> string -> Types.kind option
 val find_type : t -> string -> Kind.type_entry option
 val find_value : t -> string -> Types.t option
+
+val find_value_target : t -> string -> (Types.t * string) option
+(** The public scheme and its runtime binding name (which may be a method selector). *)
+
+val method_key : Trait_check.trait_info -> int -> string
+val find_trait_method : Trait_check.trait_info -> string -> (Types.t * string) option
+
+val unqualified_methods :
+  Trait_check.trait_info list -> (Types.t * string) Map.Make(String).t
+
 val find_pattern : t -> string -> Infer.pattern_entry option
 val find_constructor : t -> string -> Kind.constructor option
 val values : t -> (string * Types.t) list

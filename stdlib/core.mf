@@ -53,3 +53,195 @@ pub builtin val ref_get : forall a. Ref a -> a         = "%ref_get"
 pub builtin val ref_set : forall a. Ref a -> a -> Unit = "%ref_set"
 
 pub builtin val print : String -> Unit = "%print"
+
+(* 5. Ordering and the standard contracts. *)
+pub type Ordering = LT | EQ | GT
+
+pub trait Eq a = {
+  eq : a -> a -> Bool,
+  neq : a -> a -> Bool = fun x y -> if eq x y then false else true
+}
+
+pub trait (Eq a) => Ord a = {
+  compare : a -> a -> Ordering,
+  lt : a -> a -> Bool = fun x y -> match compare x y with | LT -> true | _ -> false,
+  max : a -> a -> a = fun x y -> match compare x y with | GT -> x | _ -> y,
+  min : a -> a -> a = fun x y -> match compare x y with | LT -> x | _ -> y
+}
+
+pub trait Show a = { show : a -> String }
+
+pub trait Functor (f : Type -> Type) = {
+  map : forall a b. (a -> b) -> f a -> f b
+}
+
+(* 6. Primitives backing the standard instances.  Every runtime primitive used by core
+   is declared here with its full explicit signature. *)
+builtin val int_to_string : Int -> String = "%int_to_string"
+builtin val bool_to_string : Bool -> String = "%bool_to_string"
+builtin val str_concat : String -> String -> String = "%str_concat"
+builtin val str_eq : String -> String -> Bool = "%str_eq"
+builtin val str_cmp : String -> String -> Int = "%str_cmp"
+
+builtin val rec_eq :
+  forall (r : Row). (RowFields Eq r) => Rec r -> Rec r -> Bool = "%rec_eq"
+builtin val rec_cmp :
+  forall (r : Row). (RowFields Ord r) => (Ordering -> Int) -> Rec r -> Rec r -> Int =
+  "%rec_cmp"
+builtin val rec_show :
+  forall (r : Row). (RowFields Show r) => Rec r -> String = "%rec_show"
+
+builtin val variant_eq :
+  forall (r : Row). (RowFields Eq r) => Variant r -> Variant r -> Bool = "%variant_eq"
+builtin val variant_cmp :
+  forall (r : Row). (RowFields Ord r) => (Ordering -> Int) -> Variant r -> Variant r -> Int =
+  "%variant_cmp"
+builtin val variant_show :
+  forall (r : Row). (RowFields Show r) => Variant r -> String = "%variant_show"
+
+(* 7. Pure lexical helpers shared by the standard instances. *)
+let ordering_of_sign : Int -> Ordering =
+  fun sign -> if sign < 0 then LT else if sign > 0 then GT else EQ
+
+let ordering_to_sign : Ordering -> Int =
+  fun order -> match order with | LT -> -1 | EQ -> 0 | GT -> 1
+
+(* 8. Standard instances.  [Eq] and [Ord] instances only supply the required member so
+   the trait defaults ([neq], [lt], [max], [min]) are exercised. *)
+impl Eq Unit = { eq = fun _ _ -> true }
+impl Ord Unit = { compare = fun _ _ -> EQ }
+impl Show Unit = { show = fun _ -> "()" }
+
+impl Eq Bool = {
+  eq = fun left right -> if left then right else if right then false else true
+}
+impl Ord Bool = {
+  compare =
+    fun left right -> if left then (if right then EQ else GT) else (if right then LT else EQ)
+}
+impl Show Bool = { show = fun value -> bool_to_string value }
+
+impl Eq Int = { eq = fun left right -> left == right }
+impl Ord Int = {
+  compare = fun left right -> if left < right then LT else if left > right then GT else EQ
+}
+impl Show Int = { show = fun value -> int_to_string value }
+
+impl Eq String = { eq = fun left right -> str_eq left right }
+impl Ord String = { compare = fun left right -> ordering_of_sign (str_cmp left right) }
+impl Show String = { show = fun text -> text }
+
+impl (Eq a) => Eq (Option a) = {
+  eq =
+    fun left right ->
+      match left with
+      | None -> (match right with | None -> true | Some _ -> false)
+      | Some left_value -> (match right with | None -> false | Some right_value -> eq left_value right_value)
+}
+
+impl (Ord a) => Ord (Option a) = {
+  compare =
+    fun left right ->
+      match left with
+      | None -> (match right with | None -> EQ | Some _ -> LT)
+      | Some left_value -> (match right with | None -> GT | Some right_value -> compare left_value right_value)
+}
+
+impl (Show a) => Show (Option a) = {
+  show =
+    fun value ->
+      match value with
+      | None -> "None"
+      | Some payload -> str_concat "Some " (show payload)
+}
+
+impl (Eq a) => Eq (List a) = {
+  eq =
+    fun left right ->
+      match left with
+      | Nil -> (match right with | Nil -> true | Cons _ _ -> false)
+      | Cons left_head left_tail ->
+          match right with
+          | Nil -> false
+          | Cons right_head right_tail ->
+              if eq left_head right_head then eq left_tail right_tail else false
+}
+
+impl (Ord a) => Ord (List a) = {
+  compare =
+    fun left right ->
+      match left with
+      | Nil -> (match right with | Nil -> EQ | Cons _ _ -> LT)
+      | Cons left_head left_tail ->
+          match right with
+          | Nil -> GT
+          | Cons right_head right_tail ->
+              let head_order = compare left_head right_head in
+              match head_order with
+              | EQ -> compare left_tail right_tail
+              | _ -> head_order
+}
+
+impl (Show a) => Show (List a) = {
+  show =
+    fun items ->
+      match items with
+      | Nil -> "[]"
+      | Cons _ _ ->
+          let rec go = fun prefix rest ->
+            match rest with
+            | Nil -> "]"
+            | Cons item tail -> str_concat prefix (str_concat (show item) (go ", " tail))
+          in
+          go "[" items
+}
+
+impl (Eq a, Eq b) => Eq (a, b) = {
+  eq =
+    fun left right ->
+      match left with
+      | (left_first, left_second) ->
+          match right with
+          | (right_first, right_second) ->
+              if eq left_first right_first then eq left_second right_second else false
+}
+
+impl (Ord a, Ord b) => Ord (a, b) = {
+  compare =
+    fun left right ->
+      match left with
+      | (left_first, left_second) ->
+          match right with
+          | (right_first, right_second) ->
+              let first_order = compare left_first right_first in
+              match first_order with
+              | EQ -> compare left_second right_second
+              | _ -> first_order
+}
+
+impl (Show a, Show b) => Show (a, b) = {
+  show =
+    fun value ->
+      match value with
+      | (first, second) ->
+          str_concat "("
+            (str_concat (show first) (str_concat ", " (str_concat (show second) ")")))
+}
+
+impl (RowFields Eq r) => Eq (Rec r) = {
+  eq = fun left right -> rec_eq left right
+}
+impl (RowFields Ord r) => Ord (Rec r) = {
+  compare = fun left right -> ordering_of_sign (rec_cmp ordering_to_sign left right)
+}
+impl (RowFields Show r) => Show (Rec r) = { show = fun value -> rec_show value }
+
+impl (RowFields Eq r) => Eq (Variant r) = {
+  eq = fun left right -> variant_eq left right
+}
+impl (RowFields Ord r) => Ord (Variant r) = {
+  compare = fun left right -> ordering_of_sign (variant_cmp ordering_to_sign left right)
+}
+impl (RowFields Show r) => Show (Variant r) = {
+  show = fun value -> variant_show value
+}

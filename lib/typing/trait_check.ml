@@ -1372,3 +1372,30 @@ let check ~env ~types ~is_root ~prior_traits ~prior_instances ~module_name progr
       program
   in
   (local_traits, local_instances)
+
+(* ------------------------------------------------------------------ *)
+(* Generated instances (newtype deriving)                              *)
+(* ------------------------------------------------------------------ *)
+
+(** Validate an instance synthesized by [Deriving.generate] with the same Phase 2a
+    premises/coherence contract applied to an explicit [D_impl]. The driver supplies the
+    already-accepted local instances and the prior-module table in [existing]; this
+    function does not mutate any global registry. *)
+let validate_generated_instance ~traits ~is_root ~module_name ~(trait : trait_info)
+    ~existing (instance : instance_info) =
+  ( match Types.spine instance.head with
+  | TCon info, arguments
+    when info.stamp = trait.head.stamp && List.length arguments = List.length trait.params
+    ->
+      ()
+  | _ ->
+      type_error instance.span "generated instance head does not match contract '%s'"
+        trait.name
+  );
+  let atoms = check_instance_premises ~traits ~span:instance.span instance in
+  check_minimal_visibility ~span:instance.span trait instance;
+  check_orphan ~is_root ~module_name ~span:instance.span trait instance;
+  check_member_coverage ~span:instance.span trait instance;
+  check_coverage ~traits ~span:instance.span trait instance atoms;
+  check_global_coherence ~span:instance.span trait instance existing;
+  instance

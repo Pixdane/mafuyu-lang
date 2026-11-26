@@ -4,11 +4,53 @@ type t = {
   kinds : Types.kind Names.t;
   types : Kind.type_entry Names.t;
   values : Types.t Names.t;
+  methods : (Types.t * string) Names.t;
   patterns : Infer.pattern_entry Names.t;
   constructors : Kind.constructor Names.t;
   traits : Trait_check.trait_info list;
   instances : Trait_check.instance_info list;
 }
+
+let method_key (trait : Trait_check.trait_info) index =
+  Printf.sprintf "@method:%s:%d" trait.name index
+
+let method_target (trait : Trait_check.trait_info) index (member : Trait_check.member) =
+  let arguments = List.map (fun binder -> Types.TBound binder) trait.params in
+  let predicate = Types.application (Types.TCon trait.head) arguments in
+  ( Types.TForall
+      (trait.params, Types.qualify [ Types.CPred predicate ] member.member_signature),
+    method_key trait index
+  )
+
+let find_trait_method (trait : Trait_check.trait_info) name =
+  let rec find index = function
+    | [] -> None
+    | (member : Trait_check.member) :: rest ->
+        if String.equal member.member_name name then
+          Some (method_target trait index member)
+        else find (index + 1) rest
+  in
+  find 0 trait.members
+
+let unqualified_methods traits =
+  List.fold_left
+    (fun all (trait : Trait_check.trait_info) ->
+      List.fold_left
+        (fun all (name, target) ->
+          Names.update name
+            (function None -> Some (Some target) | Some _ -> Some None)
+            all
+        )
+        all
+        (List.mapi
+           (fun index (member : Trait_check.member) ->
+             (member.member_name, method_target trait index member)
+           )
+           trait.members
+        )
+    )
+    Names.empty traits
+  |> Names.filter_map (fun _ candidate -> candidate)
 
 let create ~kinds ~types ~values ~patterns ~traits ~instances =
   (* The stamp is identity; variance and role are scope-specific facts. Substitute
@@ -94,10 +136,19 @@ let create ~kinds ~types ~values ~patterns ~traits ~instances =
       )
       (Names.empty, Names.empty) types
   in
+  let traits = List.map (Trait_check.map_trait_types export) traits in
+  let methods =
+    unqualified_methods
+      (List.filter
+         (fun (trait : Trait_check.trait_info) -> trait.visibility <> Core_ast.Private)
+         traits
+      )
+  in
   {
     kinds;
     types;
     constructors;
+    methods;
     values = Names.of_list (List.map (fun (name, typ) -> (name, export typ)) values);
     patterns =
       Names.of_list
@@ -107,16 +158,26 @@ let create ~kinds ~types ~values ~patterns ~traits ~instances =
            )
            patterns
         );
-    traits = List.map (Trait_check.map_trait_types export) traits;
+    traits;
     instances = List.map (Trait_check.map_instance_types export) instances;
   }
 
 let find_kind t name = Names.find_opt name t.kinds
 let find_type t name = Names.find_opt name t.types
-let find_value t name = Names.find_opt name t.values
+
+let find_value_target t name =
+  match Names.find_opt name t.values with
+  | Some scheme -> Some (scheme, name)
+  | None -> Names.find_opt name t.methods
+
+let find_value t name = Option.map fst (find_value_target t name)
 let find_pattern t name = Names.find_opt name t.patterns
 let find_constructor t name = Names.find_opt name t.constructors
-let values t = Names.bindings t.values
+
+let values t =
+  Names.union (fun _ value _ -> Some value) t.values (Names.map fst t.methods)
+  |> Names.bindings
+
 let types t = Names.bindings t.types
 let traits t = t.traits
 let instances t = t.instances

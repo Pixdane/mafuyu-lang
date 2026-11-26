@@ -47,6 +47,9 @@ let error span fmt =
 
 let text = Symbol.text
 let qtexts (q : C.qname) = List.map text q
+
+(* Evidence locals use names source pattern binders cannot spell. *)
+let evidence_key id = "$ev" ^ string_of_int id
 let scope_opt env module_name = try Some (env.scope module_name) with Not_found -> None
 let definition_opt env global = try Some (env.definition global) with Not_found -> None
 
@@ -241,7 +244,9 @@ and rp_node =
   | R_wild
   | R_var of string
   | R_lit of C.literal
-  | R_ctor of constructor * rp list
+  | R_ctor of constructor * int list * rp list
+      (** Constructor, sealed dictionary evidence ids in declaration order, then the
+          surface arguments. *)
   | R_tuple of rp list
   | R_record of (Symbol.t * rp) list
   | R_row of (Symbol.t * rp) list * rp option
@@ -319,6 +324,7 @@ and opaque_pattern env scope depth (pattern : Typed_ast.pattern) =
   | Typed_ast.P_variant_peel (_, inner) -> opaque_pattern env scope depth inner
   | Typed_ast.P_record fields ->
       List.exists (fun (_, inner) -> opaque_pattern env scope depth inner) fields
+  | Typed_ast.P_evidence (_, inner) -> opaque_pattern env scope depth inner
   | Typed_ast.P_row_record (fields, tail) ->
       List.exists (fun (_, inner) -> opaque_pattern env scope depth inner) fields
       || Option.fold ~none:false ~some:recurse tail
@@ -384,11 +390,22 @@ let rec resolve_pattern env ~subst ~module_name (pattern : Typed_ast.pattern) =
       rp pattern.span typ (R_variant (name, Option.map here payload))
   | Typed_ast.P_variant_peel (name, inner) ->
       rp pattern.span typ (R_peel (name, here inner))
+  | Typed_ast.P_evidence (ids, inner) -> (
+      let inner = here inner in
+      match inner.rnode with
+      | R_ctor (constructor, [], arguments) ->
+          rp inner.rspan inner.rtyp (R_ctor (constructor, ids, arguments))
+      | R_ctor _ ->
+          error pattern.span "duplicate sealed dictionary evidence on a constructor"
+      | _ ->
+          error pattern.span
+            "sealed dictionary evidence is only valid on a GADT data constructor"
+    )
   | Typed_ast.P_con (qname, arguments) -> (
       let arguments = List.map here arguments in
       let path = qtexts qname in
       match resolve_constructor env scope path with
-      | Some constructor -> rp pattern.span typ (R_ctor (constructor, arguments))
+      | Some constructor -> rp pattern.span typ (R_ctor (constructor, [], arguments))
       | None -> (
           match resolve_pattern_global scope path with
           | None ->
@@ -530,7 +547,7 @@ and to_np env pattern =
   | R_wild | R_var _ -> wild typ
   | R_lit literal -> { np_node = N_lit literal; np_typ = typ }
   | R_hidden _ -> opaque_np typ
-  | R_ctor (constructor, arguments) ->
+  | R_ctor (constructor, _, arguments) ->
       { np_node = N_ctor (constructor, List.map (to_np env) arguments); np_typ = typ }
   | R_tuple elements ->
       { np_node = N_tuple (List.map (to_np env) elements); np_typ = typ }
@@ -1213,25 +1230,51 @@ let rec compile_rp env decision locals access path rp k fail =
       in
       compile_fields env decision locals access path rp.rspan ~scoped:true fields after
         fail
-  | R_ctor (constructor, arguments) ->
+  | R_ctor (constructor, sealed, arguments) ->
       let arity = constructor.runtime.arity in
+      let offset =
+        let count = arity - constructor.runtime.source_arity in
+        if count < 0 then 0 else count
+      in
       let success =
-        let rec go locals index = function
+        let rec dictionaries locals index = function
+          | [] -> arguments_loop locals 0 arguments
+          | id :: rest ->
+              if constructor.runtime.erased then
+                error rp.rspan
+                  "sealed dictionary evidence is not available on an erased newtype \
+                   constructor";
+              let projected =
+                if arity <= 1 then
+                  D.at rp.rspan (D.Project (D.Constructor_arg (arity, 0), access))
+                else D.at rp.rspan (D.Project (D.Constructor_arg (arity, index), access))
+              in
+              let local = fresh decision.ids in
+              D.at rp.rspan
+                (D.Let
+                   ( local,
+                     projected,
+                     dictionaries ((evidence_key id, local) :: locals) (index + 1) rest
+                   )
+                )
+        and arguments_loop locals index = function
           | [] -> k locals
           | argument :: rest ->
               let projected =
                 if constructor.runtime.erased then access
                 else if arity <= 1 then
                   D.at rp.rspan (D.Project (D.Constructor_arg (arity, 0), access))
-                else D.at rp.rspan (D.Project (D.Constructor_arg (arity, index), access))
+                else
+                  D.at rp.rspan
+                    (D.Project (D.Constructor_arg (arity, offset + index), access))
               in
               compile_rp env decision locals projected
-                (P_ctor_arg (constructor.runtime.tag, arity, index) :: path)
+                (P_ctor_arg (constructor.runtime.tag, arity, offset + index) :: path)
                 argument
-                (fun locals -> go locals (index + 1) rest)
+                (fun locals -> arguments_loop locals (index + 1) rest)
                 fail
         in
-        go locals 0 arguments
+        dictionaries locals 0 sealed
       in
       if not constructor.runtime.erased then
         at (D.Test (D.Tag_is constructor.runtime.tag, access, success, fail))
@@ -1378,6 +1421,65 @@ let lower_variant_payload span payload =
   | None -> D.at span (D.Literal C.L_unit)
   | Some expression -> expression
 
+(* ------------------------------------------------------------------ *)
+(* Evidence lowering                                                   *)
+(* ------------------------------------------------------------------ *)
+
+let rec lower_evidence_node state lookup span (ev : Evidence.t) : D.expr =
+  let at node = D.at span node in
+  let recurse = lower_evidence_node state lookup span in
+  let apply head arguments =
+    List.fold_left
+      (fun function_ argument -> at (D.Apply (function_, recurse argument)))
+      head arguments
+  in
+  match ev with
+  | Evidence.Ev_zero ->
+      error span "internal error: zero-slot evidence has no runtime representation"
+  | Evidence.Ev_var id -> (
+      match lookup id with
+      | Some local -> at (D.Var (D.Local local))
+      | None -> error span "internal error: unbound dictionary evidence variable %d" id
+    )
+  | Evidence.Ev_global global -> at (D.Var (D.Global global))
+  | Evidence.Ev_super (dict, index) -> at (D.Dict_super (recurse dict, index))
+  | Evidence.Ev_instance (global, arguments) ->
+      let apply_arguments head arguments =
+        List.fold_left
+          (fun function_ argument ->
+            at (D.Apply (function_, at (D.Make_once (recurse argument))))
+          )
+          head arguments
+      in
+      apply_arguments (at (D.Var (D.Global global))) arguments
+  | Evidence.Ev_qapply (function_, []) ->
+      (* A quantified dictionary with no remaining runtime premises is compiled as a
+         one-argument closure; the eager argument is ignored. *)
+      at (D.Apply (recurse function_, at (D.Literal Core_ast.L_unit)))
+  | Evidence.Ev_qapply (function_, arguments) -> apply (recurse function_) arguments
+  | Evidence.Ev_qlam (ids, body) ->
+      let bound = List.map (fun id -> (id, fresh state)) ids in
+      let lookup id =
+        match List.assoc_opt id bound with Some local -> Some local | None -> lookup id
+      in
+      let body = lower_evidence_node state lookup span body in
+      let parameters = if bound = [] then [ fresh state ] else List.map snd bound in
+      List.fold_right (fun local body -> at (D.Fun (local, body))) parameters body
+  | Evidence.Ev_row_empty -> at D.Row_dict_empty
+  | Evidence.Ev_row_extend (label, field, tail) ->
+      at (D.Row_dict_extend (label, recurse field, recurse tail))
+  | Evidence.Ev_row_super (dict, index) -> at (D.Row_dict_super (recurse dict, index))
+  | Evidence.Ev_row_field (dict, label) -> at (D.Row_dict_field (label, recurse dict))
+  | Evidence.Ev_row_rest (dict, label) -> at (D.Row_dict_rest (label, recurse dict))
+  | Evidence.Ev_lazy dict -> at (D.Make_once (recurse dict))
+  | Evidence.Ev_force dict -> at (D.Force_once (recurse dict))
+
+let lower_slot state lookup span slot =
+  match !slot with
+  | Some ev -> lower_evidence_node state lookup span ev
+  | None ->
+      error span "internal error: dictionary evidence was not resolved before lowering"
+
 let rec lower_expr state env locals (expression : Typed_ast.expr) =
   let at node = D.at expression.Typed_ast.span node in
   match expression.Typed_ast.node with
@@ -1462,6 +1564,25 @@ let rec lower_expr state env locals (expression : Typed_ast.expr) =
              lower_expr state env locals else_
            )
         )
+  | Typed_ast.E_evidence_apply (function_, slots) ->
+      let lookup id = List.assoc_opt (evidence_key id) locals in
+      let function_ = lower_expr state env locals function_ in
+      List.fold_left
+        (fun function_ slot ->
+          at (D.Apply (function_, lower_slot state lookup expression.Typed_ast.span slot))
+        )
+        function_ slots
+  | Typed_ast.E_evidence_fun (ids, body) ->
+      let bound = List.map (fun id -> (id, fresh state)) ids in
+      let locals =
+        List.map (fun (id, local) -> (evidence_key id, local)) bound @ locals
+      in
+      let body = lower_expr state env locals body in
+      List.fold_right (fun (_, local) body -> at (D.Fun (local, body))) bound body
+  | Typed_ast.E_evidence slot ->
+      lower_slot state
+        (fun id -> List.assoc_opt (evidence_key id) locals)
+        expression.Typed_ast.span slot
   | Typed_ast.E_fun (pattern, body) -> lower_function state env locals pattern body
   | Typed_ast.E_match (scrutinee, arms) ->
       lower_match state env locals expression.span scrutinee arms
@@ -1543,11 +1664,25 @@ and lower_function state env locals (pattern : Typed_ast.pattern) body =
 (* Entry points                                                        *)
 (* ------------------------------------------------------------------ *)
 
-let lower env expression = lower_expr { next = 0 } env [] expression
+let make_state ?(min_local = 0) evidence =
+  let maximum =
+    List.fold_left (fun maximum (_, local) -> max maximum local) (-1) evidence
+  in
+  { next = max min_local (maximum + 1) }
+
+let lower_with_evidence ?(min_local = 0) env evidence expression =
+  let locals = List.map (fun (id, local) -> (evidence_key id, local)) evidence in
+  lower_expr (make_state ~min_local evidence) env locals expression
+
+let lower_evidence ?(min_local = 0) span evidence (value : Evidence.t) =
+  let lookup id = List.assoc_opt id evidence in
+  lower_evidence_node (make_state ~min_local evidence) lookup span value
+
+let lower env expression = lower_with_evidence env [] expression
 
 (** Runtime construction function for a bidirectional pattern synonym. *)
 let lower_synonym env definition =
-  let state = { next = 0 } in
+  let state = make_state [] in
   match definition.rhs with
   | Typed_ast.View (_, value) -> lower_expr state env [] value
   | Typed_ast.Synonym pattern ->
@@ -1604,6 +1739,10 @@ let lower_synonym env definition =
         | Typed_ast.P_wild ->
             error pattern.span "a wildcard cannot appear in a pattern synonym"
         | Typed_ast.P_type _ -> error pattern.span "type patterns are not constructible"
+        | Typed_ast.P_evidence (_, _) ->
+            error pattern.span
+              "a pattern synonym cannot construct a constructor that seals dictionary \
+               evidence"
         | Typed_ast.P_con (qname, arguments) -> (
             let path = qtexts qname in
             let arguments = List.map construct arguments in

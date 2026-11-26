@@ -32,6 +32,13 @@ and expr_node =
   | E_fun of pattern * expr
   | E_match of expr * arm list
   | E_let of let_group * expr
+  | E_evidence_apply of expr * Evidence.slot list
+      (** Apply the still-pending dictionaries of an instantiated scheme. Every slot is
+          non-zero; zero runtime-slot proofs are erased during inference. *)
+  | E_evidence_fun of int list * expr
+      (** Abstract the given evidence ids as leading dictionary parameters. *)
+  | E_evidence of Evidence.slot
+      (** A resolved evidence value, read from a slot after solving. *)
 
 and arm = { arm_vars : Core_ast.qvar list; arm_pattern : pattern; arm_body : expr }
 and let_group = { recursive : bool; bindings : binding list }
@@ -58,6 +65,9 @@ and pattern_node =
   | P_tuple of pattern list
   | P_record of (Core_ast.name * pattern) list
   | P_row_record of (Core_ast.name * pattern) list * pattern option
+  | P_evidence of int list * pattern
+      (** Sealed GADT dictionary payload: [P_evidence (ids, P_con ...)] extracts one
+          dictionary per id from the leading payload slots, in declaration order. *)
 
 type pattern_rhs = Synonym of pattern | View of bool * expr
 
@@ -72,6 +82,45 @@ let at span typ node = { node; span; typ }
 let expr_type (e : expr) = e.typ
 let pattern_type (p : pattern) = p.typ
 
+(** Visit every evidence use slot reachable from an expression, including slots inside
+    nested bindings, match arms and function bodies. Instance-level dictionary caches and
+    the lowering pass use this to find all sites that still need a runtime dictionary. *)
+let rec iter_evidence_slots f (expression : expr) =
+  let visit = iter_evidence_slots f in
+  match expression.node with
+  | E_var _ | E_con _ | E_literal _ | E_variant _ | E_type _ | E_row_empty -> ()
+  | E_annot (inner, _) -> visit inner
+  | E_tuple elements -> List.iter visit elements
+  | E_record fields -> List.iter (fun (_, value) -> visit value) fields
+  | E_row_extend (base, fields) | E_row_update (base, fields) ->
+      visit base;
+      List.iter (fun (_, value) -> visit value) fields
+  | E_row_remove (base, _) | E_select (base, _) -> visit base
+  | E_apply (function_, argument) ->
+      visit function_;
+      visit argument
+  | E_variant_inject (_, payload) -> visit payload
+  | E_neg inner -> visit inner
+  | E_seq (first, second) ->
+      visit first;
+      visit second
+  | E_if (condition, then_, else_) ->
+      visit condition;
+      visit then_;
+      visit else_
+  | E_fun (_, body) -> visit body
+  | E_match (scrutinee, arms) ->
+      visit scrutinee;
+      List.iter (fun (arm : arm) -> visit arm.arm_body) arms
+  | E_let (group, body) ->
+      List.iter (fun (binding : binding) -> visit binding.value) group.bindings;
+      visit body
+  | E_evidence_apply (function_, slots) ->
+      visit function_;
+      List.iter f slots
+  | E_evidence slot -> f slot
+  | E_evidence_fun (_, body) -> visit body
+
 (** Every variable bound by a pattern, in left-to-right order. The type of a binding is
     the node type of its [P_var]. *)
 let rec pattern_bindings (pattern : pattern) : (Core_ast.name * typ) list =
@@ -84,5 +133,6 @@ let rec pattern_bindings (pattern : pattern) : (Core_ast.name * typ) list =
   | P_variant_peel (_, inner) -> pattern_bindings inner
   | P_annot (inner, _) -> pattern_bindings inner
   | P_record fields -> List.concat_map (fun (_, p) -> pattern_bindings p) fields
+  | P_evidence (_, inner) -> pattern_bindings inner
   | P_row_record (fields, tail) ->
       List.concat_map (fun (_, p) -> pattern_bindings p) fields @ of_option tail

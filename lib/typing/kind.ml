@@ -17,6 +17,7 @@ type nominal = {
   parameters : Types.binder list;
   export_variances : Types.variance list;
   newtype_rhs : (Types.binder list * Types.t) option;
+  persist_marker : bool;
 }
 
 type type_entry =
@@ -1097,6 +1098,7 @@ type nominal_state = {
   ns_info : Types.tcon_info;
   ns_params : param list;
   ns_layout : nominal_layout;
+  ns_persist_marker : bool;
   ns_restricted : bool array;
   mutable ns_ctors : (string * constructor) list;
   mutable ns_fields : (string * Types.t) list;
@@ -1127,6 +1129,7 @@ let entry_of_state (state : entry_state) : type_entry =
           parameters = param_binders state.ns_params;
           export_variances = List.map export_variance_of_param state.ns_params;
           newtype_rhs = state.ns_newtype_rhs;
+          persist_marker = state.ns_persist_marker;
         }
   | Alias_state state ->
       let params = param_binders state.as_params in
@@ -1248,6 +1251,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
     Hashtbl.replace local_types name state;
     type_order := (name, visibility, state) :: !type_order
   in
+  let marked_persist = List.exists (fun name -> String.equal (sym name) "Persist") in
   List.iter
     (fun (decl : C.decl) ->
       match decl.C.node with
@@ -1285,6 +1289,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_info = info;
               ns_params = params;
               ns_layout = (match def.type_rhs with C.Record _ -> Record | C.Sum _ -> Sum);
+              ns_persist_marker = marked_persist def.type_deriving;
               ns_restricted = restricted;
               ns_ctors = [];
               ns_fields = [];
@@ -1315,6 +1320,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_info = info;
               ns_params = params;
               ns_layout = Newtype;
+              ns_persist_marker = marked_persist def.newtype_deriving;
               ns_restricted = Array.make (List.length params) false;
               ns_ctors = [];
               ns_fields = [];
@@ -1368,6 +1374,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_info = info;
               ns_params = params;
               ns_layout = Abstract;
+              ns_persist_marker = false;
               ns_restricted = Array.make (List.length params) false;
               ns_ctors = [];
               ns_fields = [];
@@ -1378,7 +1385,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
           add_type (sym name) visibility (Nominal_state state);
           trait_pending :=
             !trait_pending @ [ (state, params, supers, members, decl.C.span) ]
-      | C.D_builtin (visibility, C.B_type (name, params, result_kind, _)) ->
+      | C.D_builtin (visibility, C.B_type (name, params, result_kind, deriving)) ->
           let params =
             make_params ~lookup_kind ~relaxed:true ~allow_constraint:true decl.C.span
               params
@@ -1400,6 +1407,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_info = info;
               ns_params = params;
               ns_layout = Abstract;
+              ns_persist_marker = marked_persist deriving;
               ns_restricted = Array.make (List.length params) false;
               ns_ctors = [];
               ns_fields = [];
@@ -1426,6 +1434,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_info = info;
               ns_params = params;
               ns_layout = Abstract;
+              ns_persist_marker = false;
               ns_restricted = Array.make (List.length params) false;
               ns_ctors = [];
               ns_fields = [];
@@ -1466,6 +1475,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
                     ns_info = info;
                     ns_params = [];
                     ns_layout = Abstract;
+                    ns_persist_marker = false;
                     ns_restricted = [||];
                     ns_ctors = [];
                     ns_fields = [];

@@ -18,3 +18,8 @@
  (name test_phase2a)
  (modules test_phase2a)
  (libraries mafuyu_lang alcotest))
+
+(test
+ (name test_phase2b)
+ (modules test_phase2b)
+ (libraries mafuyu_lang alcotest))

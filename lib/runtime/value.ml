@@ -49,6 +49,9 @@ type value =
   | VFunN of (value array -> value)
   | VDict of { supers : value once_cell array; methods : value array }
   | VRowDict of (int * value) array
+  | VOnce of value once_cell
+    (* Internal lazy dictionary evidence. Never produced by surface expressions other
+       than the evidence-lowering nodes; forcing it yields the wrapped dictionary. *)
   | VTypeRep of TypeRep.t
   | VAny of {
       mutable uid : int;
@@ -79,6 +82,128 @@ let record entries = VRec { uid = 0; fields = sorted_fields entries }
 let variant tag payload = VVariant { uid = 0; tag; payload }
 let poly sym payload = VPolyVar { uid = 0; sym = Symbol.id sym; depth = 0; payload }
 let any rep dicts payload = VAny { uid = 0; rep; dicts; payload }
+
+(** All [once_cell] superclass slots are built without forcing their thunks; the
+    caller-supplied methods are already fully evaluated method values. *)
+let make_dict supers methods = VDict { supers = Array.map make_once supers; methods }
+
+let once thunk = VOnce (make_once thunk)
+
+(** Force any chain of internal lazy cells. Surface dictionary projection nodes may
+    receive an explicitly lazy evidence expression in addition to the implicit [once_cell]
+    used by [VDict.supers], so flattening here keeps both forms safe. *)
+let rec force_lazy = function
+  | VOnce cell -> force_lazy (force_once cell)
+  | value -> value
+
+let force_cell value = match value with VOnce _ -> force_lazy value | value -> value
+(* Evidence lowering may reach an already-materialized value when an argument
+         was forced at its binding site; forcing it again is the identity. *)
+
+let dict_super dict index =
+  match force_lazy dict with
+  | VDict { supers; _ } ->
+      if index < 0 || index >= Array.length supers then
+        raise (Error (Printf.sprintf "superclass slot %d is out of bounds" index));
+      force_lazy (force_once supers.(index))
+  | _ -> raise (Error "superclass projection on a non-dictionary value")
+
+let dict_method dict index =
+  match force_lazy dict with
+  | VDict { methods; _ } ->
+      if index < 0 || index >= Array.length methods then
+        raise (Error (Printf.sprintf "method slot %d is out of bounds" index));
+      methods.(index)
+  | _ -> raise (Error "method projection on a non-dictionary value")
+
+let row_dict_empty = VRowDict [||]
+
+let row_dict_entries value =
+  match force_lazy value with
+  | VRowDict entries -> entries
+  | _ -> raise (Error "expected a row dictionary")
+
+let row_field_name (name, _) = Symbol.name_of_id name
+
+(** Stable UTF-8 insertion. Entries with equal labels keep the newly supplied field first,
+    so an outer shadow always precedes the slots it shadows. *)
+let row_dict_extend symbol entry tail =
+  let entries = row_dict_entries tail in
+  let name = Symbol.text symbol in
+  let length = Array.length entries in
+  let rec lower lo hi =
+    if lo = hi then lo
+    else
+      let mid = lo + ((hi - lo) / 2) in
+      if String.compare (row_field_name entries.(mid)) name < 0 then lower (mid + 1) hi
+      else lower lo mid
+  in
+  let index = lower 0 length in
+  let result = Array.make (length + 1) (Symbol.id symbol, entry) in
+  Array.blit entries 0 result 0 index;
+  result.(index) <- (Symbol.id symbol, entry);
+  Array.blit entries index result (index + 1) (length - index);
+  VRowDict result
+
+let row_dict_field_index symbol entries =
+  let target = Symbol.id symbol in
+  let rec find index =
+    if index >= Array.length entries then
+      raise
+        (Error (Printf.sprintf "row dictionary has no field '%s'" (Symbol.text symbol)))
+    else if fst entries.(index) = target then index
+    else find (index + 1)
+  in
+  find 0
+
+(** First (outermost) dictionary for a label. *)
+let row_dict_field symbol row =
+  let entries = row_dict_entries row in
+  snd entries.(row_dict_field_index symbol entries)
+
+(** Remove only the outermost slot for a label, keeping inner shadows. *)
+let row_dict_rest symbol row =
+  let entries = row_dict_entries row in
+  let index = row_dict_field_index symbol entries in
+  let length = Array.length entries in
+  let result = Array.make (length - 1) entries.(0) in
+  Array.blit entries 0 result 0 index;
+  Array.blit entries (index + 1) result index (length - index - 1);
+  VRowDict result
+
+(** [RowFields P r => RowFields S r]: project every slot's dictionary to superclass slot
+    [index]. The mapped row dictionary itself is built lazily by its caller when it is
+    placed into a [once_cell]. *)
+let row_dict_super index row =
+  let entries = row_dict_entries row in
+  VRowDict (Array.map (fun (symbol, dict) -> (symbol, dict_super dict index)) entries)
+
+(** Locate the canonical [(UTF-8 label, depth)] slot of a polymorphic variant. *)
+let row_dict_variant_id symbol_id depth row =
+  let entries = row_dict_entries row in
+  let length = Array.length entries in
+  let rec first index =
+    if index >= length then
+      raise
+        (Error
+           (Printf.sprintf "row dictionary has no field '%s'" (Symbol.name_of_id symbol_id)
+           )
+        )
+    else if fst entries.(index) = symbol_id then index
+    else first (index + 1)
+  in
+  let first = first 0 in
+  let index = first + depth in
+  if depth < 0 || index >= length || fst entries.(index) <> symbol_id then
+    raise
+      (Error
+         (Printf.sprintf "row dictionary has no depth %d slot for '%s'" depth
+            (Symbol.name_of_id symbol_id)
+         )
+      );
+  (index, snd entries.(index))
+
+let row_dict_variant symbol depth row = row_dict_variant_id (Symbol.id symbol) depth row
 
 let field_index fields sym =
   let name = Symbol.text sym in
@@ -311,6 +436,7 @@ and show_into buffer = function
   | VFun1 _ | VFun2 _ | VFun3 _ | VFun4 _ | VFunN _ -> Buffer.add_string buffer "<fun>"
   | VDict _ -> Buffer.add_string buffer "<dict>"
   | VRowDict _ -> Buffer.add_string buffer "<rowdict>"
+  | VOnce _ -> Buffer.add_string buffer "<once>"
   | VTypeRep _ -> Buffer.add_string buffer "<typerep>"
   | VAny _ -> Buffer.add_string buffer "<any>"
   | VNative _ -> Buffer.add_string buffer "<fun>"

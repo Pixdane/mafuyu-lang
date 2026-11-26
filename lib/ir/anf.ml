@@ -27,6 +27,22 @@ and rhs =
   | Row_extend of (Symbol.t * atom) array * atom
   | Row_update of atom * (Symbol.t * atom) array
   | Row_remove of atom * Symbol.t
+  | Make_dict of atom array * atom array
+    (* Superclass closure atoms then method atoms. The runtime wraps supers in a
+       [once_cell], so no superclass body runs here. *)
+  | Make_rec_dict of D.local * (D.local * atom) list * atom list * atom list
+    (* Lexical self slot; lazily cached captures as [Fun] thunks; superclass [Fun]
+       thunks; method [Fun] values. Every closure is built against the self slot,
+       but no body is evaluated. *)
+  | Dict_super of atom * int
+  | Dict_method of atom * int
+  | Make_once of atom
+  | Force_once of atom
+  | Row_dict_empty
+  | Row_dict_extend of Symbol.t * atom * atom
+  | Row_dict_super of atom * int
+  | Row_dict_field of Symbol.t * atom
+  | Row_dict_rest of Symbol.t * atom
   | Poly of Symbol.t * atom
   | Inject of Symbol.t * atom
   | Project of D.projection * atom
@@ -51,6 +67,7 @@ and node =
 type top =
   | Builtin of D.global * string * Span.t
   | Bindings of bool * (D.global * term) list
+  | Dictionaries of (D.global * term) list
 
 type modul = { name : string; declarations : top list }
 
@@ -153,6 +170,95 @@ let lower (input : D.modul) : modul =
               );
             tail = false;
           }
+    | D.Make_dict (supers, methods) ->
+        (* Superclass expressions become thunks; the runtime only wraps them in a
+           [once_cell] and never forces them during construction. *)
+        let super_closures =
+          List.map
+            (fun (expr : D.expr) ->
+              let parameter = fresh () in
+              Fun (parameter, lower_expr expr (ret expr.D.span))
+            )
+            supers
+        in
+        lower_atoms methods (fun method_atoms ->
+            lower_immediate span
+              (Make_dict (Array.of_list super_closures, Array.of_list method_atoms))
+              kont
+        )
+    | D.Make_rec_dict (self, captures, supers, methods) ->
+        (* The self slot is allocated by the runtime. Every closure is built against
+           it, but no body is evaluated by this node. Captures are always wrapped:
+           evaluating their expression yields the cached subdictionary. *)
+        let capture_closures =
+          List.map
+            (fun ((slot : D.local), (expr : D.expr)) ->
+              let parameter = fresh () in
+              (slot, Fun (parameter, lower_expr expr (ret expr.D.span)))
+            )
+            captures
+        in
+        let super_closures =
+          List.map
+            (fun (expr : D.expr) ->
+              match expr.D.node with
+              | D.Fun (parameter, body) ->
+                  Fun (parameter, lower_expr body (ret body.D.span))
+              | _ ->
+                  let parameter = fresh () in
+                  Fun (parameter, lower_expr expr (ret expr.D.span))
+            )
+            supers
+        in
+        let method_closures =
+          List.map
+            (fun (expr : D.expr) ->
+              match expr.D.node with
+              | D.Fun (parameter, body) ->
+                  Fun (parameter, lower_expr body (ret body.D.span))
+              | _ -> invalid_arg "Anf.lower: Make_rec_dict member is not a function"
+            )
+            methods
+        in
+        lower_immediate span
+          (Make_rec_dict (self, capture_closures, super_closures, method_closures))
+          kont
+    | D.Dict_super (dict, index) ->
+        lower_unary span dict (fun atom -> Dict_super (atom, index)) kont
+    | D.Dict_method (dict, index) ->
+        lower_unary span dict (fun atom -> Dict_method (atom, index)) kont
+    | D.Make_once expr ->
+        (* Deferred evaluation: the operand only runs when the cell is forced. *)
+        let parameter = fresh () in
+        lower_immediate span
+          (Make_once (Fun (parameter, lower_expr expr (ret expr.D.span))))
+          kont
+    | D.Force_once cell -> lower_unary span cell (fun atom -> Force_once atom) kont
+    | D.Row_dict_empty -> lower_immediate span Row_dict_empty kont
+    | D.Row_dict_extend (label, field, tail) ->
+        lower_expr field
+          {
+            k =
+              (fun field_atom ->
+                lower_expr tail
+                  {
+                    k =
+                      (fun tail_atom ->
+                        lower_immediate span
+                          (Row_dict_extend (label, field_atom, tail_atom))
+                          kont
+                      );
+                    tail = false;
+                  }
+              );
+            tail = false;
+          }
+    | D.Row_dict_super (dict, index) ->
+        lower_unary span dict (fun atom -> Row_dict_super (atom, index)) kont
+    | D.Row_dict_field (label, dict) ->
+        lower_unary span dict (fun atom -> Row_dict_field (label, atom)) kont
+    | D.Row_dict_rest (label, dict) ->
+        lower_unary span dict (fun atom -> Row_dict_rest (label, atom)) kont
     | D.Poly (label, payload) ->
         lower_unary span payload (fun atom -> Poly (label, atom)) kont
     | D.Inject (label, payload) ->
@@ -270,6 +376,9 @@ let lower (input : D.modul) : modul =
           );
         tail = false;
       }
+  and lower_immediate span (rhs : rhs) (kont : kont) : term =
+    let value = fresh () in
+    mk span (Let (value, rhs, kont.k (Var (D.Local value))))
   and lower_branch span (kont : kont) (build : (D.expr -> term) -> term) : term =
     (* [build target] receives the function lowering one branch. In tail position
        both branches simply inherit [kont]; in a value context a parameterized join
@@ -314,6 +423,12 @@ let lower (input : D.modul) : modul =
   let lower_top (top : D.top) : top =
     match top with
     | D.Builtin (global, primitive, span) -> Builtin (global, primitive, span)
+    | D.Dictionaries entries ->
+        Dictionaries
+          (List.map
+             (fun (global, expr) -> (global, lower_expr expr (ret expr.D.span)))
+             entries
+          )
     | D.Bindings (recursive, bindings) ->
         Bindings
           ( recursive,
