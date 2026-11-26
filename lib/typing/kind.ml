@@ -1167,6 +1167,62 @@ and occurs_free_constraint bound name (c : C.constraint_) =
   | C.C_row_fields (predicate, row) ->
       occurs_free_name bound name predicate || occurs_free_name bound name row
 
+let rec occurs_bound id typ =
+  match Types.repr typ with
+  | Types.TBound binder -> binder.binder_id = id
+  | Types.TSkolem (binder, _) -> binder.binder_id = id
+  | Types.TVar _ | Types.TCon _ | Types.TRow_empty | Types.TTraits_empty -> false
+  | Types.TApp (function_, argument)
+  | Types.TArrow (function_, argument)
+  | Types.TTraits_extend (function_, argument) ->
+      occurs_bound id function_ || occurs_bound id argument
+  | Types.TTuple elements -> List.exists (occurs_bound id) elements
+  | Types.TForall (binders, body) ->
+      (not (List.exists (fun (binder : Types.binder) -> binder.binder_id = id) binders))
+      && occurs_bound id body
+  | Types.TQual (constraints, body) ->
+      List.exists (Types.exists_constraint_type (occurs_bound id)) constraints
+      || occurs_bound id body
+  | Types.TRow_extend (_, field, rest) -> occurs_bound id field || occurs_bound id rest
+
+let validate_persist_constructor_conditions span type_name ~explicit ~result_arguments
+    conditions =
+  let explicit_ids =
+    List.map (fun (binder : Types.binder) -> binder.binder_id) explicit
+  in
+  let bare_existential binder =
+    List.mem binder.Types.binder_id explicit_ids
+    && not (List.exists (occurs_bound binder.Types.binder_id) result_arguments)
+  in
+  let reject () =
+    error span
+      "constructor conditions of the persistent type '%s' may only use 'TypeRep b' and \
+       bare-variable 'Persist b' for existential variables b"
+      type_name
+  in
+  List.iter
+    (function
+      | Types.CPred predicate -> (
+          match Types.spine predicate with
+          | Types.TCon info, [ argument ] when Types.is_core "TypeRep" info -> (
+              match Types.repr argument with
+              | Types.TBound binder when bare_existential binder -> ()
+              | _ -> reject ()
+            )
+          | Types.TCon info, [ argument ] when Types.is_core "Persist" info -> (
+              match Types.repr argument with
+              | Types.TBound binder
+                when Types.equal_kind binder.binder_kind Types.KType
+                     && bare_existential binder ->
+                  ()
+              | _ -> reject ()
+            )
+          | _ -> reject ()
+        )
+      | Types.CLacks _ | Types.CRowFields _ | Types.CForall _ -> reject ()
+      )
+    conditions
+
 let rec peel_gadt_prefix (t : C.typ) =
   match t.C.node with
   | C.T_forall (qvars, body) ->
@@ -2061,6 +2117,14 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
                       in
                       let explicit, conditions, body = Types.peel resolved in
                       let arguments, result = split_arrows body in
+                      if state.ns_persist_marker then
+                        validate_persist_constructor_conditions state.ns_span
+                          state.ns_name ~explicit
+                          ~result_arguments:
+                            (let _, result_arguments = flatten_t_app result in
+                             result_arguments
+                            )
+                          conditions;
                       variance_types := List.rev_append arguments !variance_types;
                       let head, result_arguments = flatten_t_app result in
                       ( match head with

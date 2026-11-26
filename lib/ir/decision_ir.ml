@@ -101,6 +101,10 @@ and node =
        same recursive scope. The final two lists contain lambdas for supers and
        methods. No body is evaluated while the dictionary is built, and the finished
        dictionary is published to the self slot before the node returns. *)
+  | Method_stub of global * local list
+    (* A stateless method reference: the runtime resolves [global] in the *current* world
+       and applies the captured evidence values, so a hot-patched implementation takes
+       effect for dictionaries retained from an older world. *)
   | Dict_super of expr * int
   | Dict_method of expr * int
   | Make_once of expr

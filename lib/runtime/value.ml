@@ -199,6 +199,12 @@ type value =
   | VFun4 of (value -> value -> value -> value -> value)
   | VFunN of (value array -> value)
   | VDict of { supers : value once_cell array; methods : value array }
+  | VSelf of value ref
+  | VMethod_stub of {
+      slot : string * string;
+      captures : value array;
+      globals : (string * string, value) Hashtbl.t;
+    }
   | VRowDict of (int * value) array
   | VProtoEntry of TypeRep.t * value
     (* Internal anchor for a protocol dictionary entry. The ground protocol witness stays
@@ -215,6 +221,8 @@ type value =
       dicts : (int * value) array;
       payload : value;
     }
+  | VSet of { mutable uid : int; ord : value; elems : value list }
+  | VMap of { mutable uid : int; ord : value; entries : (value * value) list }
   | VNative of exn
 
 type t = value
@@ -265,10 +273,14 @@ let canonical_proto_entries entries =
 let any rep dicts payload =
   VAny { uid = 0; rep; dicts = canonical_proto_entries dicts; payload }
 
+let set ord elems = VSet { uid = 0; ord; elems }
+let map ord entries = VMap { uid = 0; ord; entries }
+
 (** All [once_cell] superclass slots are built without forcing their thunks; the
     caller-supplied methods are already fully evaluated method values. *)
 let make_dict supers methods = VDict { supers = Array.map make_once supers; methods }
 
+let dict_with supers methods = VDict { supers; methods }
 let once thunk = VOnce (make_once thunk)
 
 (** Force any chain of internal lazy cells. Surface dictionary projection nodes may
@@ -744,6 +756,8 @@ let literal = function
 (** Read the mutable identity of a compound node; scalar and leaf nodes report [0]. *)
 let uid = function
   | VTuple { uid; _ } -> uid
+  | VSet { uid; _ } -> uid
+  | VMap { uid; _ } -> uid
   | VRec { uid; _ } -> uid
   | VVariant { uid; _ } -> uid
   | VPolyVar { uid; _ } -> uid
@@ -755,6 +769,8 @@ let uid = function
 let set_uid value identity =
   match value with
   | VTuple node -> node.uid <- identity
+  | VSet node -> node.uid <- identity
+  | VMap node -> node.uid <- identity
   | VRec node -> node.uid <- identity
   | VVariant node -> node.uid <- identity
   | VPolyVar node -> node.uid <- identity
@@ -819,6 +835,28 @@ and show_into buffer = function
       Buffer.add_string buffer (Symbol.name_of_id sym);
       show_payload buffer payload
   | VFun1 _ | VFun2 _ | VFun3 _ | VFun4 _ | VFunN _ -> Buffer.add_string buffer "<fun>"
+  | VSet { elems; _ } ->
+      Buffer.add_string buffer "set[";
+      List.iteri
+        (fun index element ->
+          if index > 0 then Buffer.add_string buffer ", ";
+          show_into buffer element
+        )
+        elems;
+      Buffer.add_string buffer "]"
+  | VMap { entries; _ } ->
+      Buffer.add_string buffer "map[";
+      List.iteri
+        (fun index (key, value) ->
+          if index > 0 then Buffer.add_string buffer ", ";
+          show_into buffer key;
+          Buffer.add_string buffer " => ";
+          show_into buffer value
+        )
+        entries;
+      Buffer.add_string buffer "]"
+  | VSelf _ -> Buffer.add_string buffer "<self>"
+  | VMethod_stub _ -> Buffer.add_string buffer "<method>"
   | VDict _ -> Buffer.add_string buffer "<dict>"
   | VRowDict _ -> Buffer.add_string buffer "<rowdict>"
   | VProtoEntry (_, entry) -> show_into buffer entry

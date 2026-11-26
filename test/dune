@@ -33,3 +33,7 @@
  (name test_phase3b)
  (modules test_phase3b)
  (libraries mafuyu_lang alcotest))
+
+(test
+ (name test_phase4a)
+ (libraries mafuyu_lang alcotest))

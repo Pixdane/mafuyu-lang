@@ -18,6 +18,7 @@ type atom =
   | Literal of Core_ast.literal
   | Constructor of D.constructor
   | Fun of D.local * term
+  | Method_stub of D.global * D.local list
 
 and rhs =
   | Atom of atom
@@ -34,6 +35,7 @@ and rhs =
     (* Lexical self slot; lazily cached captures as [Fun] thunks; superclass [Fun]
        thunks; method [Fun] values. Every closure is built against the self slot,
        but no body is evaluated. *)
+  | Method_stub of D.global * D.local list
   | Dict_super of atom * int
   | Dict_method of atom * int
   | Make_once of atom
@@ -242,19 +244,12 @@ let lower (input : D.modul) : modul =
             )
             supers
         in
-        let method_closures =
-          List.map
-            (fun (expr : D.expr) ->
-              match expr.D.node with
-              | D.Fun (parameter, body) ->
-                  Fun (parameter, lower_expr body (ret body.D.span))
-              | _ -> invalid_arg "Anf.lower: Make_rec_dict member is not a function"
-            )
-            methods
-        in
-        lower_immediate span
-          (Make_rec_dict (self, capture_closures, super_closures, method_closures))
-          kont
+        lower_atoms methods (fun method_atoms ->
+            lower_immediate span
+              (Make_rec_dict (self, capture_closures, super_closures, method_atoms))
+              kont
+        )
+    | D.Method_stub (slot, captures) -> kont.k (Method_stub (slot, captures))
     | D.Dict_super (dict, index) ->
         lower_unary span dict (fun atom -> Dict_super (atom, index)) kont
     | D.Dict_method (dict, index) ->

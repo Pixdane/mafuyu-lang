@@ -13,6 +13,9 @@ type lowering = {
   constructors : (int * string, Pattern.constructor) Hashtbl.t;
   definitions : (D.global, Pattern.definition) Hashtbl.t;
   mutable modules : D.modul list;
+  mutable type_descriptors : (string * Kind.declaration) list;
+  kind_nominals : (int, Kind.nominal) Hashtbl.t;
+  mutable world_instances : World.instance_meta list;
 }
 
 type open_node_state = {
@@ -61,6 +64,8 @@ type checked_dictionary = {
   supers : Evidence.t list;
   methods : method_code list;
   representation : Evidence.t option;
+  instance_head : Types.t option;
+  instance_trait : string option;
 }
 
 let make_lowering () =
@@ -71,6 +76,9 @@ let make_lowering () =
     constructors = Hashtbl.create 32;
     definitions = Hashtbl.create 16;
     modules = [];
+    type_descriptors = [];
+    kind_nominals = Hashtbl.create 32;
+    world_instances = [];
   }
 
 exception Module_error of Diagnostic.t
@@ -534,7 +542,17 @@ let check_dictionaries ~(env : Infer.env) ~value_target ~traits ~explicit ~deriv
           in
           (None, methods)
     in
-    { global; span; parameters; self; supers; methods; representation }
+    {
+      global;
+      span;
+      parameters;
+      self;
+      supers;
+      methods;
+      representation;
+      instance_head = Some instance.head;
+      instance_trait = Some trait.name;
+    }
   in
   ( defaults,
     List.map (fun instance -> dictionary instance None) explicit
@@ -619,6 +637,7 @@ let lower_dictionaries (context : Pattern.env) traits defaults dictionaries =
       )
       defaults
   in
+  let slot_bindings = ref [] in
   let dictionaries =
     List.map
       (fun dictionary ->
@@ -663,17 +682,39 @@ let lower_dictionaries (context : Pattern.env) traits defaults dictionaries =
           Pattern.lower_evidence ~min_local dictionary.span parameters
         in
         let lower_capture = Pattern.lower_evidence ~min_local dictionary.span available in
+        let stable_head =
+          match dictionary.instance_head with Some head -> Types.show head | None -> "?"
+        in
+        let stable_trait = Option.value dictionary.instance_trait ~default:"?" in
+        let explicit_build = ref None in
         let methods =
-          List.map
-            (fun implementation ->
-              let fn =
+          List.mapi
+            (fun index implementation ->
+              let fn, roster =
                 match implementation with
-                | `Explicit method_ -> lower_method ~min_local locals method_
-                | `Default (slot, _) -> force slot
+                | `Explicit method_ ->
+                    let body = lower_method ~min_local locals method_ in
+                    let slot_name =
+                      Printf.sprintf "@slot:%s:%s:%d" stable_trait stable_head index
+                    in
+                    let slot_global = (context.current, slot_name) in
+                    let capture_slots = List.init argument_slot Fun.id in
+                    let slot_body =
+                      List.fold_right
+                        (fun slot body -> at (D.Fun (slot, body)))
+                        capture_slots body
+                    in
+                    slot_bindings := (slot_global, slot_body) :: !slot_bindings;
+                    explicit_build := Some ();
+                    (at (D.Method_stub (slot_global, capture_slots)), true)
+                | `Default (slot, _) -> (force slot, false)
                 | `Derived index ->
-                    at (D.Dict_method (force (fst (Option.get representation)), index))
+                    ( at (D.Dict_method (force (fst (Option.get representation)), index)),
+                      false
+                    )
               in
-              at (D.Fun (argument_slot, at (D.Apply (fn, local argument_slot))))
+              if roster then fn
+              else at (D.Fun (argument_slot, at (D.Apply (fn, local argument_slot))))
             )
             planned_methods
         in
@@ -704,6 +745,10 @@ let lower_dictionaries (context : Pattern.env) traits defaults dictionaries =
   ( match selectors @ defaults with
     | [] -> []
     | wrappers -> [ D.Bindings (false, wrappers) ]
+    )
+  @ ( match !slot_bindings with
+    | [] -> []
+    | bindings -> [ D.Bindings (false, List.rev bindings) ]
     )
   @ match dictionaries with [] -> [] | _ -> [ D.Dictionaries dictionaries ]
 
@@ -1491,6 +1536,38 @@ let check_program ~lowering ~world ~name ~is_stdlib ~is_root ~interfaces ~prior_
   let defaults, dictionaries =
     check_dictionaries ~env ~value_target ~traits ~explicit ~derived program
   in
+  Option.iter
+    (fun (lowering : lowering) ->
+      List.iter
+        (fun (declaration : Kind.declaration) ->
+          lowering.type_descriptors <- (name, declaration) :: lowering.type_descriptors;
+          match declaration.entry with
+          | Kind.Nominal nominal ->
+              Hashtbl.replace lowering.kind_nominals nominal.info.stamp nominal
+          | Kind.Alias _ -> ()
+        )
+        headers.types;
+      let instances = explicit @ List.map fst derived in
+      List.iter2
+        (fun (instance : Trait_check.instance_info) (dictionary : checked_dictionary) ->
+          let premises =
+            List.filter
+              (fun premise -> not (Evidence.is_zero_slot_constraint premise))
+              instance.premises
+          in
+          lowering.world_instances <-
+            {
+              World.instance_head = instance.head;
+              instance_premises = premises;
+              instance_factory = dictionary.global;
+              instance_trait = instance.trait_name;
+              instance_arity = List.length dictionary.parameters;
+            }
+            :: lowering.world_instances
+        )
+        instances dictionaries
+    )
+    lowering;
   let exported_values = ref Names.empty in
   let export name span scheme =
     exported_values := Names.add name (freeze_export span name scheme) !exported_values
@@ -1546,7 +1623,7 @@ let with_source by_file (error : Diagnostic.t) =
       Diagnostic.with_source Stdlib_source.source error
   | None -> error
 
-let check_sources_with ?root ~lowering sources =
+let check_sources_with_lowering ?root ~lowering sources =
   let* inputs = indexed_sources sources in
   let root =
     match root with
@@ -1641,7 +1718,7 @@ let check_sources_with ?root ~lowering sources =
         )
       )
       world.opens;
-    Ok (List.rev checked)
+    Ok (lowering, List.rev checked)
   with
   | Module_error error
   | Kind.Error error
@@ -1651,6 +1728,10 @@ let check_sources_with ?root ~lowering sources =
   | Solver.Error error
   ->
     Error (with_source by_file error)
+
+let check_sources_with ?root ~lowering sources =
+  let* _, checked = check_sources_with_lowering ?root ~lowering sources in
+  Ok checked
 
 let typecheck_sources sources = check_sources_with ~lowering:None sources
 let check_sources sources = check_sources_with ~lowering:(Some (make_lowering ())) sources
@@ -1691,3 +1772,207 @@ let check_modules filenames =
 let run_modules ?print ?entry filenames =
   let* sources = read_sources filenames in
   run_sources ?print ?entry sources
+
+(* -------------------------------------------------------------------------- *)
+(* Runtime world construction (layer 1)                                        *)
+(* -------------------------------------------------------------------------- *)
+
+let rec type_rep_of_type typ =
+  match Types.repr typ with
+  | Types.TCon info -> Some (Value.TypeRep.con ~stamp:info.stamp ~name:info.name)
+  | Types.TApp (function_, argument) -> (
+      match (type_rep_of_type function_, type_rep_of_type argument) with
+      | Some function_, Some argument -> Some (Value.TypeRep.app function_ argument)
+      | _ -> None
+    )
+  | Types.TRow_empty -> Some (Value.TypeRep.row_type [||])
+  | Types.TRow_extend _ as row -> (
+      let rec fields acc row =
+        match row with
+        | Types.TRow_empty -> Some acc
+        | Types.TRow_extend (label, field, rest) -> (
+            match type_rep_of_type (Types.repr field) with
+            | Some representation ->
+                fields ((Symbol.text label, representation) :: acc) (Types.repr rest)
+            | None -> None
+          )
+        | _ -> None
+      in
+      match fields [] (Types.repr row) with
+      | Some fields ->
+          let fields =
+            List.sort (fun (left, _) (right, _) -> String.compare left right) fields
+          in
+          Some (Value.TypeRep.row_type (Array.of_list fields))
+      | None -> None
+    )
+  | Types.TVar _ | Types.TBound _ | Types.TSkolem _ | Types.TArrow _ | Types.TTuple _
+  | Types.TForall _ | Types.TQual _ | Types.TTraits_empty | Types.TTraits_extend _ ->
+      None
+
+let rec type_rep_of_scheme typ =
+  match Types.repr typ with
+  | Types.TQual (_, body) -> type_rep_of_scheme body
+  | Types.TForall _ | Types.TArrow _ -> None
+  | body -> type_rep_of_type body
+
+let type_meta_of_declaration (declaration : Kind.declaration) =
+  match declaration.entry with
+  | Kind.Alias _ -> None
+  | Kind.Nominal nominal ->
+      let info = nominal.info in
+      Some
+        {
+          World.type_stamp = info.stamp;
+          type_name = info.name;
+          type_origin = info.origin_module;
+          type_visibility = info.visibility;
+          type_kind = info.kind;
+          type_layout = nominal.layout;
+          type_fields = nominal.fields;
+          type_constructors =
+            List.map
+              (fun (name, (constructor : Kind.constructor)) -> (name, constructor.scheme))
+              nominal.constructors;
+          type_newtype_rhs = Option.map snd nominal.newtype_rhs;
+          type_persistable = Option.value nominal.persistable ~default:false;
+          type_auto_structural =
+            (match nominal.layout with Kind.Record | Kind.Sum -> true | _ -> false);
+        }
+
+type lowered = {
+  lower : lowering;
+  checked : checked_module list;
+  modules : Anf.modul list;
+  entry : string;
+}
+
+let lowered_types (compiled : lowered) =
+  List.filter_map
+    (fun (_, declaration) ->
+      match type_meta_of_declaration declaration with
+      | Some meta -> Some (meta.World.type_origin ^ "." ^ meta.type_name, meta)
+      | None -> None
+    )
+    compiled.lower.type_descriptors
+
+let validate_state_roots (lowering : lowering) checked =
+  let lookup_nominal stamp = Hashtbl.find_opt lowering.kind_nominals stamp in
+  let diagnostic span message = Diagnostic.make Diagnostic.Type span message in
+  List.find_map
+    (fun (module_ : checked_module) ->
+      if String.equal module_.name "Core" then None
+      else
+        List.find_map
+          (function
+            | Typed_ast.Value (Core_ast.Private, _) -> None
+            | Typed_ast.Value (_, binding) -> (
+                let rec body_of typ =
+                  match Types.repr typ with
+                  | Types.TQual ([], inner) -> body_of inner
+                  | Types.TQual (_ :: _, _) ->
+                      Some
+                        (Error
+                           (diagnostic binding.span
+                              "a state root may not carry a constraint context"
+                           )
+                        )
+                  | Types.TForall _ -> None
+                  | typ -> Some (Ok typ)
+                in
+                match body_of binding.scheme with
+                | None -> None
+                | Some (Error diagnostic) -> Some diagnostic
+                | Some (Ok typ) -> (
+                    match Types.repr typ with
+                    | Types.TArrow _ -> None
+                    | _ -> (
+                        match
+                          Persist.prove ~current_module:module_.name ~lookup_nominal
+                            ~givens:[] typ
+                        with
+                        | Persist.Proved -> None
+                        | Persist.Blocked ->
+                            Some
+                              (diagnostic binding.span
+                                 (Printf.sprintf
+                                    "state root '%s' has an undecided Persist obligation"
+                                    (Symbol.text binding.name)
+                                 )
+                              )
+                        | Persist.Refuted message ->
+                            Some
+                              (diagnostic binding.span
+                                 (Printf.sprintf "state root '%s' is not persistable: %s"
+                                    (Symbol.text binding.name) message
+                                 )
+                              )
+                      )
+                  )
+              )
+            | Typed_ast.Pattern _ | Typed_ast.Static _ -> None
+            )
+          module_.typed
+    )
+    checked
+
+let compile_lowered ?root sources =
+  try
+    let lowering = make_lowering () in
+    let* lowering, checked =
+      check_sources_with_lowering ?root ~lowering:(Some lowering) sources
+    in
+    let lowering = Option.get lowering in
+    ( match validate_state_roots lowering checked with
+    | Some diagnostic -> raise (Module_error diagnostic)
+    | None -> ()
+    );
+    let modules = List.rev_map Anf.lower lowering.modules in
+    let entry =
+      match root with
+      | Some entry -> entry
+      | None -> (
+          match List.rev checked with module_ :: _ -> module_.name | [] -> "main"
+        )
+    in
+    Ok { lower = lowering; checked; modules; entry }
+  with Module_error diagnostic -> Error diagnostic
+
+let build_world (compiled : lowered) =
+  let lowering = compiled.lower in
+  let checked = compiled.checked in
+  let modules = compiled.modules in
+  let entry = compiled.entry in
+  let world = Eval.build_world ~entry modules in
+  List.iter
+    (fun (_, declaration) ->
+      match type_meta_of_declaration declaration with
+      | Some meta -> World.add_type world meta
+      | None -> ()
+    )
+    lowering.type_descriptors;
+  world.World.instances <- lowering.world_instances;
+  List.iter
+    (fun (module_ : checked_module) ->
+      if not (String.equal module_.name "Core") then
+        List.iter
+          (function
+            | Typed_ast.Value (_, binding) -> (
+                let name = Symbol.text binding.name in
+                match type_rep_of_scheme binding.scheme with
+                | None -> ()
+                | Some representation -> (
+                    match World.global world (module_.name, name) with
+                    | Some value ->
+                        World.register_root world
+                          ~name:(module_.name ^ "." ^ name)
+                          ~typ:representation value
+                    | None -> ()
+                  )
+              )
+            | Typed_ast.Pattern _ | Typed_ast.Static _ -> ()
+            )
+          module_.typed
+    )
+    checked;
+  world

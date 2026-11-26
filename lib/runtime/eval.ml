@@ -14,17 +14,8 @@ module IntMap = Map.Make (Int)
 
 type join = { join_param : D.local option; join_body : Anf.term; join_env : env }
 
-and dispatch_state = {
-  tables : (int, D.dispatch_entry list) Hashtbl.t;
-  primary :
-    (int, (int * int array * D.global * Value.value array) option Atomic.t) Hashtbl.t;
-  composite : (int, (string, D.global * Value.value array) Hashtbl.t) Hashtbl.t;
-  rcon : (int, (string, D.global * Value.value array) Hashtbl.t) Hashtbl.t;
-  world_id : int;
-}
-
 and env = {
-  globals : (string * string, Value.value) Hashtbl.t;
+  world : World.t;
   slots : (string * string, Value.value option ref) Hashtbl.t;
       (* Dictionary slots allocated before any initializer runs. A slot stays [None]
          only while the module's first initialization step is still in progress. *)
@@ -34,7 +25,8 @@ and env = {
          every closure in the group sees the complete set of bindings. *)
   memos : (int * (int, Value.value) Hashtbl.t) list;
   joins : (int * join) list;
-  dispatch : dispatch_state;
+  self_slot : int option;
+  self_cell : Value.value ref option;
 }
 
 type closure = { closure_env : env; parameter : D.local; body : Anf.term }
@@ -62,8 +54,17 @@ exception Closure of closure
 exception Constructor of constructor_state
 exception Runtime_error of Span.t * string
 
-let empty_env globals slots dispatch =
-  { globals; slots; vars = IntMap.empty; rec_vars = []; memos = []; joins = []; dispatch }
+let empty_env world slots =
+  {
+    world;
+    slots;
+    vars = IntMap.empty;
+    rec_vars = [];
+    memos = [];
+    joins = [];
+    self_slot = None;
+    self_cell = None;
+  }
 
 let bind_local env local value = { env with vars = IntMap.add local value env.vars }
 
@@ -361,6 +362,116 @@ let primitives ~print ~call =
          Value.VString (Value.TypeRep.show (Value.as_typerep "type_id_show" value))
        )
     );
+  let ordering_tag name = Symbol.id (Symbol.intern name) in
+  let lt_tag = ordering_tag "Core.LT"
+  and eq_tag = ordering_tag "Core.EQ"
+  and gt_tag = ordering_tag "Core.GT" in
+  let compare_with ord left right =
+    let compare = Value.dict_method ord 0 in
+    let result = call (call compare left) right in
+    match result with
+    | Value.VVariant { tag; _ } when tag = lt_tag -> -1
+    | Value.VVariant { tag; _ } when tag = eq_tag -> 0
+    | Value.VVariant { tag; _ } when tag = gt_tag -> 1
+    | _ -> raise (Value.Error "Ord.compare did not return an Ordering")
+  in
+  let rec set_add ord element = function
+    | [] -> [ element ]
+    | head :: tail ->
+        let order = compare_with ord element head in
+        if order < 0 then element :: head :: tail
+        else if order = 0 then head :: tail
+        else head :: set_add ord element tail
+  in
+  let rec set_member ord element = function
+    | [] -> false
+    | head :: tail ->
+        let order = compare_with ord element head in
+        if order = 0 then true
+        else if order < 0 then false
+        else set_member ord element tail
+  in
+  let rec map_add ord key value = function
+    | [] -> [ (key, value) ]
+    | ((head_key, _) as head) :: tail ->
+        let order = compare_with ord key head_key in
+        if order < 0 then (key, value) :: head :: tail
+        else if order = 0 then (key, value) :: tail
+        else head :: map_add ord key value tail
+  in
+  let rec map_find ord key = function
+    | [] -> None
+    | (head_key, head_value) :: tail ->
+        let order = compare_with ord key head_key in
+        if order = 0 then Some head_value
+        else if order < 0 then None
+        else map_find ord key tail
+  in
+  let cons_tag = Symbol.id (Symbol.intern "Core.Cons")
+  and nil_tag = Symbol.id (Symbol.intern "Core.Nil")
+  and some_tag = Symbol.id (Symbol.intern "Core.Some")
+  and none_tag = Symbol.id (Symbol.intern "Core.None") in
+  let list_of_values values =
+    List.fold_right
+      (fun value tail -> Value.variant cons_tag (Value.tuple [| value; tail |]))
+      values
+      (Value.variant nil_tag Value.VUnit)
+  in
+  let as_set operation = function
+    | Value.VSet { ord; elems; _ } -> (ord, elems)
+    | _ -> raise (Value.Error (operation ^ " expects a Set"))
+  in
+  let as_map operation = function
+    | Value.VMap { ord; entries; _ } -> (ord, entries)
+    | _ -> raise (Value.Error (operation ^ " expects a Map"))
+  in
+  add "%set_empty" (Value.VFun2 (fun ord _ -> Value.set ord []));
+  add "%set_insert"
+    (Value.VFun2
+       (fun element set ->
+         let ord, elems = as_set "set_insert" set in
+         Value.set ord (set_add ord element elems)
+       )
+    );
+  add "%set_mem"
+    (Value.VFun2
+       (fun element set ->
+         let ord, elems = as_set "set_mem" set in
+         Value.VBool (set_member ord element elems)
+       )
+    );
+  add "%set_to_list"
+    (Value.VFun1
+       (fun set ->
+         let _, elems = as_set "set_to_list" set in
+         list_of_values elems
+       )
+    );
+  add "%map_empty" (Value.VFun2 (fun ord _ -> Value.map ord []));
+  add "%map_insert"
+    (Value.VFun3
+       (fun key value map ->
+         let ord, entries = as_map "map_insert" map in
+         Value.map ord (map_add ord key value entries)
+       )
+    );
+  add "%map_lookup"
+    (Value.VFun2
+       (fun key map ->
+         let ord, entries = as_map "map_lookup" map in
+         match map_find ord key entries with
+         | Some value -> Value.variant some_tag value
+         | None -> Value.variant none_tag Value.VUnit
+       )
+    );
+  add "%map_to_list"
+    (Value.VFun1
+       (fun map ->
+         let _, entries = as_map "map_to_list" map in
+         list_of_values
+           (List.map (fun (key, value) -> Value.tuple [| key; value |]) entries)
+       )
+    );
   add "%ref_new" (Value.VFun1 (fun value -> Value.VRef (ref value)));
   add "%ref_get"
     (Value.VFun1
@@ -501,341 +612,6 @@ let negate span value =
   | _ -> runtime_error span "negation expects Int or Float"
 
 (* -------------------------------------------------------------------------- *)
-(* Open dispatch: node matching and partial order                             *)
-(* -------------------------------------------------------------------------- *)
-
-let rec type_pattern_vars pattern =
-  match pattern with
-  | D.TP_var index -> index + 1
-  | D.TP_con _ -> 0
-  | D.TP_app (left, right) -> max (type_pattern_vars left) (type_pattern_vars right)
-  | D.TP_row_type fields ->
-      List.fold_left
-        (fun count (_, field) -> max count (type_pattern_vars field))
-        0 fields
-  | D.TP_row_proto elements ->
-      List.fold_left
-        (fun count element -> max count (type_pattern_vars element))
-        0 elements
-
-let node_vars node =
-  List.fold_left (fun count pattern -> max count (type_pattern_vars pattern)) 0 node
-
-(** Match a node tuple against runtime type representations, binding each canonical
-    variable index to the representation it denotes. *)
-let rec match_type_pattern pattern rep bindings =
-  match pattern with
-  | D.TP_var index -> (
-      match bindings.(index) with
-      | Some bound -> Value.TypeRep.equal (Value.as_typerep "open dispatch" bound) rep
-      | None ->
-          bindings.(index) <- Some (Value.VTypeRep rep);
-          true
-    )
-  | D.TP_con (stamp, _) -> (
-      match Value.TypeRep.desc rep with
-      | Value.TypeRep.RCon constructor -> constructor.stamp = stamp
-      | _ -> false
-    )
-  | D.TP_app (head, argument) -> (
-      match Value.TypeRep.desc rep with
-      | Value.TypeRep.RApp (actual_head, actual_argument) ->
-          match_type_pattern head actual_head bindings
-          && match_type_pattern argument actual_argument bindings
-      | _ -> false
-    )
-  | D.TP_row_type fields -> (
-      match Value.TypeRep.desc rep with
-      | Value.TypeRep.RRowType actual ->
-          List.length fields = Array.length actual
-          && List.for_all2
-               (fun (label, field) (actual_label, actual_rep) ->
-                 String.equal label actual_label
-                 && match_type_pattern field actual_rep bindings
-               )
-               fields (Array.to_list actual)
-      | _ -> false
-    )
-  | D.TP_row_proto elements -> (
-      match Value.TypeRep.desc rep with
-      | Value.TypeRep.RRowProto actual ->
-          let patterns = Array.of_list elements in
-          let count = Array.length patterns in
-          if count <> Array.length actual then false
-          else
-            let used = Array.make count false in
-            let rec place index =
-              if index = count then true
-              else
-                let rec find candidate =
-                  if candidate = count then false
-                  else if
-                    (not used.(candidate))
-                    && match_ground_pattern patterns.(index) actual.(candidate)
-                  then begin
-                    used.(candidate) <- true;
-                    if place (index + 1) then true
-                    else begin
-                      used.(candidate) <- false;
-                      find (candidate + 1)
-                    end
-                  end
-                  else find (candidate + 1)
-                in
-                find 0
-            in
-            place 0
-      | _ -> false
-    )
-
-and match_ground_pattern pattern rep =
-  match pattern with
-  | D.TP_var _ -> false
-  | D.TP_con _ -> match_type_pattern pattern rep [||]
-  | D.TP_app _ -> match_type_pattern pattern rep [||]
-  | D.TP_row_type fields -> match_type_pattern (D.TP_row_type fields) rep [||]
-  | D.TP_row_proto elements -> match_type_pattern (D.TP_row_proto elements) rep [||]
-
-let match_node node reps =
-  let bindings = Array.make (node_vars node) None in
-  let rec check node index =
-    if index = List.length node then true
-    else
-      match_type_pattern (List.nth node index) reps.(index) bindings
-      && check node (index + 1)
-  in
-  if List.length node <> Array.length reps || not (check node 0) then None
-  else
-    Some
-      (Array.map
-         (fun binding -> match binding with Some value -> value | None -> Value.VUnit)
-         bindings
-      )
-
-let rec ground_equal_pattern left right =
-  match (left, right) with
-  | D.TP_var left, D.TP_var right -> left = right
-  | D.TP_con (left_stamp, _), D.TP_con (right_stamp, _) -> left_stamp = right_stamp
-  | D.TP_app (left_head, left_argument), D.TP_app (right_head, right_argument) ->
-      ground_equal_pattern left_head right_head
-      && ground_equal_pattern left_argument right_argument
-  | D.TP_row_type left, D.TP_row_type right ->
-      List.length left = List.length right
-      && List.for_all2
-           (fun (left_label, left_field) (right_label, right_field) ->
-             String.equal left_label right_label
-             && ground_equal_pattern left_field right_field
-           )
-           left right
-  | D.TP_row_proto left, D.TP_row_proto right ->
-      List.length left = List.length right
-      && List.for_all2 ground_equal_pattern left right
-  | _ -> false
-
-(** [pattern_subsumes specific general bindings]: does [specific] instantiate [general]?
-    [bindings] holds the values already assigned to [general]'s variables. *)
-let rec pattern_subsumes specific general bindings =
-  match general with
-  | D.TP_var index -> (
-      match bindings.(index) with
-      | Some bound -> ground_equal_pattern bound specific
-      | None ->
-          bindings.(index) <- Some specific;
-          true
-    )
-  | D.TP_con (general_stamp, _) -> (
-      match specific with D.TP_con (stamp, _) -> stamp = general_stamp | _ -> false
-    )
-  | D.TP_app (general_head, general_argument) -> (
-      match specific with
-      | D.TP_app (head, argument) ->
-          pattern_subsumes head general_head bindings
-          && pattern_subsumes argument general_argument bindings
-      | _ -> false
-    )
-  | D.TP_row_type fields -> (
-      match specific with
-      | D.TP_row_type actual ->
-          List.length fields = List.length actual
-          && List.for_all2
-               (fun (label, field) (actual_label, actual_field) ->
-                 String.equal label actual_label
-                 && pattern_subsumes actual_field field bindings
-               )
-               actual fields
-      | _ -> false
-    )
-  | D.TP_row_proto elements -> (
-      match specific with
-      | D.TP_row_proto actual ->
-          List.length elements = List.length actual
-          && List.for_all2
-               (fun actual element -> ground_equal_pattern element actual)
-               actual elements
-      | _ -> false
-    )
-
-let node_subsumes specific general =
-  if List.length specific <> List.length general then false
-  else
-    let bindings = Array.make (node_vars general) None in
-    List.for_all2
-      (fun specific general -> pattern_subsumes specific general bindings)
-      specific general
-
-let strictly_more_specific candidate other =
-  node_subsumes candidate other && not (node_subsumes other candidate)
-
-let ids_key ids = String.concat "," (Array.to_list (Array.map string_of_int ids))
-
-let all_zero_arg_rcon reps =
-  Array.for_all
-    (fun rep ->
-      match Value.TypeRep.desc rep with Value.TypeRep.RCon _ -> true | _ -> false
-    )
-    reps
-
-let rcon_key reps =
-  Array.map
-    (fun rep ->
-      match Value.TypeRep.desc rep with
-      | Value.TypeRep.RCon constructor -> constructor.stamp
-      | _ -> assert false
-    )
-    reps
-
-let world_counter = Atomic.make 0
-let new_world_id () = Atomic.fetch_and_add world_counter 1
-
-let node_equal left right =
-  List.length left = List.length right && List.for_all2 ground_equal_pattern left right
-
-let make_dispatch_state () =
-  {
-    tables = Hashtbl.create 16;
-    primary = Hashtbl.create 16;
-    composite = Hashtbl.create 16;
-    rcon = Hashtbl.create 16;
-    world_id = new_world_id ();
-  }
-
-let register_dispatch_entries state ~id entries =
-  let current = Option.value (Hashtbl.find_opt state.tables id) ~default:[] in
-  let effective =
-    List.fold_left
-      (fun entries (entry : D.dispatch_entry) ->
-        match
-          List.find_opt
-            (fun (candidate : D.dispatch_entry) -> node_equal candidate.node entry.node)
-            entries
-        with
-        | None -> entries @ [ entry ]
-        | Some existing ->
-            if entry.override && not existing.override then
-              List.map
-                (fun (candidate : D.dispatch_entry) ->
-                  if node_equal candidate.node entry.node then entry else candidate
-                )
-                entries
-            else entries
-      )
-      current entries
-  in
-  Hashtbl.replace state.tables id effective
-
-let secondary_key reps =
-  if all_zero_arg_rcon reps then `Rcon (ids_key (rcon_key reps))
-  else `Composite (ids_key (Array.map Value.TypeRep.id reps))
-
-let dispatch_entry state span id reps =
-  let ids = Array.map Value.TypeRep.id reps in
-  let primary_cell =
-    match Hashtbl.find_opt state.primary id with
-    | Some cell -> cell
-    | None ->
-        let cell = Atomic.make None in
-        Hashtbl.add state.primary id cell;
-        cell
-  in
-  match Atomic.get primary_cell with
-  | Some (world_id, cached_ids, handler, locals)
-    when world_id = state.world_id && cached_ids = ids ->
-      (handler, locals)
-  | _ -> (
-      let secondary =
-        match secondary_key reps with
-        | `Rcon key ->
-            let table =
-              match Hashtbl.find_opt state.rcon id with
-              | Some table -> table
-              | None ->
-                  let table = Hashtbl.create 64 in
-                  Hashtbl.add state.rcon id table;
-                  table
-            in
-            `Lookup (table, key)
-        | `Composite key ->
-            let table =
-              match Hashtbl.find_opt state.composite id with
-              | Some table -> table
-              | None ->
-                  let table = Hashtbl.create 64 in
-                  Hashtbl.add state.composite id table;
-                  table
-            in
-            if Hashtbl.length table > 4096 then Hashtbl.reset table;
-            `Lookup (table, key)
-      in
-      let remember handler locals =
-        Atomic.set primary_cell (Some (state.world_id, ids, handler, locals));
-        match secondary with
-        | `Lookup (table, key) -> Hashtbl.replace table key (handler, locals)
-      in
-      match secondary with
-      | `Lookup (table, key) -> (
-          match Hashtbl.find_opt table key with
-          | Some (handler, locals) ->
-              Atomic.set primary_cell (Some (state.world_id, ids, handler, locals));
-              (handler, locals)
-          | None -> (
-              let entries =
-                match Hashtbl.find_opt state.tables id with
-                | Some entries -> entries
-                | None ->
-                    runtime_error span (Printf.sprintf "unknown dispatch table %d" id)
-              in
-              let matches =
-                List.filter_map
-                  (fun (entry : D.dispatch_entry) ->
-                    match match_node entry.node reps with
-                    | Some locals -> Some (entry.node, entry.handler, locals)
-                    | None -> None
-                  )
-                  entries
-              in
-              let rec choose = function
-                | [] -> None
-                | (node, handler, locals) :: rest ->
-                    if
-                      List.exists
-                        (fun (other, _, _) -> strictly_more_specific other node)
-                        matches
-                    then choose rest
-                    else Some (node, handler, locals)
-              in
-              match choose matches with
-              | None ->
-                  runtime_error span
-                    "open dispatch found no matching type node; the static closure check \
-                     should have rejected this program"
-              | Some (_, handler, locals) ->
-                  remember handler locals;
-                  (handler, locals)
-            )
-        )
-    )
-
-(* -------------------------------------------------------------------------- *)
 (* Trampoline machine                                                          *)
 (* -------------------------------------------------------------------------- *)
 
@@ -860,7 +636,7 @@ let rec eval_atom span env atom =
                 )
         )
       | None -> (
-          match Hashtbl.find_opt env.globals (module_name, name) with
+          match World.global env.world (module_name, name) with
           | Some value -> value
           | None ->
               runtime_error span (Printf.sprintf "unbound global %s.%s" module_name name)
@@ -874,6 +650,23 @@ let rec eval_atom span env atom =
           (Constructor { constructor; remaining = constructor.arity; arguments = [] })
   | Anf.Fun (parameter, body) ->
       Value.VNative (Closure { closure_env = env; parameter; body })
+  | Anf.Method_stub (slot, captures) ->
+      let values =
+        Array.map
+          (fun local ->
+            match (env.self_slot, env.self_cell) with
+            | Some self, Some cell when self = local -> Value.VSelf cell
+            | _ -> (
+                match lookup_local env local with
+                | Some value -> value
+                | None ->
+                    runtime_error span
+                      (Printf.sprintf "method capture %d is not bound" local)
+              )
+          )
+          (Array.of_list captures)
+      in
+      Value.VMethod_stub { slot; captures = values; globals = env.world.World.globals }
 
 and loop = function
   | Return (value, []) -> value
@@ -945,6 +738,7 @@ and loop = function
   | Eval_rhs (span, rhs, env, continuation) -> (
       match rhs with
       | Anf.Atom atom -> loop (Return (eval_atom span env atom, continuation))
+      | Anf.Method_stub _ -> runtime_error span "method stub in rhs position"
       | Anf.Dispatch (id, rep_atoms, evidence_atoms, value_atoms) -> (
           let reps =
             Array.of_list
@@ -955,9 +749,11 @@ and loop = function
           in
           let evidence = List.map (eval_atom span env) evidence_atoms in
           let values = List.map (eval_atom span env) value_atoms in
-          let handler, locals = dispatch_entry env.dispatch span id reps in
+          let handler, locals =
+            World.dispatch_entry env.world.World.dispatch span id reps
+          in
           let fn =
-            match Hashtbl.find_opt env.globals handler with
+            match World.global env.world handler with
             | Some value -> value
             | None ->
                 runtime_error span
@@ -1013,10 +809,24 @@ and loop = function
              without forcing it, build all member closures against the same scope, then
              publish the flat dictionary. No member or capture body runs here. *)
           let table = Hashtbl.create 8 in
-          let inner = { env with rec_vars = table :: env.rec_vars } in
+          let self_cell = ref Value.VUnit in
+          let inner =
+            {
+              env with
+              rec_vars = table :: env.rec_vars;
+              self_slot = Some self;
+              self_cell = Some self_cell;
+            }
+          in
           let closure = function
             | Anf.Fun (parameter, body) ->
                 Value.VNative (Closure { closure_env = inner; parameter; body })
+            | _ -> runtime_error span "recursive dictionary member is not a closure"
+          in
+          let member_value = function
+            | Anf.Fun (parameter, body) ->
+                Value.VNative (Closure { closure_env = inner; parameter; body })
+            | Anf.Method_stub _ as atom -> eval_atom span inner atom
             | _ -> runtime_error span "recursive dictionary member is not a closure"
           in
           List.iter
@@ -1029,8 +839,9 @@ and loop = function
             Array.of_list
               (List.map (fun atom () -> call_value span (closure atom) Value.VUnit) supers)
           in
-          let methods = Array.of_list (List.map closure methods) in
+          let methods = Array.of_list (List.map member_value methods) in
           let dictionary = Value.make_dict supers methods in
+          self_cell := dictionary;
           Hashtbl.replace table self dictionary;
           loop (Return (dictionary, continuation))
       | Anf.Dict_super (dict, index) ->
@@ -1217,6 +1028,25 @@ and loop = function
     )
   | Bounce (span, fn, argument, continuation) -> (
       match fn with
+      | Value.VMethod_stub { slot; captures; globals } ->
+          let implementation =
+            match Hashtbl.find_opt globals slot with
+            | Some value -> value
+            | None ->
+                runtime_error span
+                  (Printf.sprintf "method slot %s.%s is not bound" (fst slot) (snd slot))
+          in
+          let method_value =
+            Array.fold_left
+              (fun fn capture ->
+                let capture =
+                  match capture with Value.VSelf cell -> !cell | value -> value
+                in
+                loop (Bounce (span, fn, capture, []))
+              )
+              implementation captures
+          in
+          loop (Bounce (span, method_value, argument, continuation))
       | Value.VNative exception_ -> (
           match exception_ with
           | Closure closure ->
@@ -1302,8 +1132,7 @@ and call_value span fn argument = loop (Bounce (span, fn, argument, []))
 let is_function_term (term : Anf.term) =
   match term.Anf.node with Anf.Return (Anf.Fun _) -> true | _ -> false
 
-let eval_top globals slots dispatch term =
-  loop (Eval (term, empty_env globals slots dispatch, []))
+let eval_top world slots term = loop (Eval (term, empty_env world slots, []))
 
 let callable = function
   | Value.VFun1 _ | Value.VFun2 _ | Value.VFun3 _ | Value.VFun4 _ | Value.VFunN _ -> true
@@ -1312,15 +1141,15 @@ let callable = function
     )
   | _ -> false
 
-let eval_modules ~entry ~print modules =
-  let globals : (string * string, Value.value) Hashtbl.t = Hashtbl.create 128 in
+let build_world ?(print = print_string) ~entry modules =
+  let world = World.create () in
+  let globals = world.World.globals in
   let slots : (string * string, Value.value option ref) Hashtbl.t = Hashtbl.create 64 in
-  let dispatch = make_dispatch_state () in
   let entry_span = Span.initial entry in
   let call fn argument = loop (Bounce (entry_span, fn, argument, [])) in
   let prims = primitives ~print ~call in
   let bind_global global value = Hashtbl.replace globals global value in
-  let eval_term term = eval_top globals slots dispatch term in
+  let eval_term term = eval_top world slots term in
   let eval_and_bind (global, term) = bind_global global (eval_term term) in
   List.iter
     (fun (module_ : Anf.modul) ->
@@ -1328,7 +1157,7 @@ let eval_modules ~entry ~print modules =
         (fun (top : Anf.top) ->
           match top with
           | Anf.Dispatch_table (id, entries) ->
-              register_dispatch_entries dispatch ~id entries
+              World.register_dispatch_entries world.World.dispatch ~id entries
           | _ -> ()
         )
         module_.Anf.declarations
@@ -1389,12 +1218,23 @@ let eval_modules ~entry ~print modules =
         module_.Anf.declarations
     )
     modules;
-  match Hashtbl.find_opt globals (entry, "main") with
+  world
+
+let apply_value _world function_ argument =
+  loop (Bounce (Span.initial "", function_, argument, []))
+
+let run_world ~entry world =
+  let entry_span = Span.initial entry in
+  match World.global world (entry, "main") with
   | None ->
       runtime_error entry_span
         (Printf.sprintf "entry module %s has no 'main' binding" entry)
   | Some main ->
       if callable main then loop (Bounce (entry_span, main, Value.VUnit, [])) else main
+
+let eval_modules ~entry ~print modules =
+  let world = build_world ~entry ~print modules in
+  run_world ~entry world
 
 let run ?print ~entry modules =
   let print = Option.value print ~default:print_string in

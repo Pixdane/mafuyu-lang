@@ -54,6 +54,18 @@ pub builtin val ref_set : forall a. Ref a -> a -> Unit = "%ref_set"
 
 pub builtin val print : String -> Unit = "%print"
 
+(* Persistent containers. Insertion and lookup reuse the sealed [Ord] dictionary stored
+   inside the value, so a hot-patched instance is picked up on the next call. *)
+pub builtin val set_empty : forall a. Ord a => Unit -> Set a = "%set_empty"
+pub builtin val set_insert : forall a. a -> Set a -> Set a = "%set_insert"
+pub builtin val set_mem : forall a. a -> Set a -> Bool = "%set_mem"
+pub builtin val set_to_list : forall a. Set a -> List a = "%set_to_list"
+
+pub builtin val map_empty : forall k v. Ord k => Unit -> Map k v = "%map_empty"
+pub builtin val map_insert : forall k v. k -> v -> Map k v -> Map k v = "%map_insert"
+pub builtin val map_lookup : forall k v. k -> Map k v -> Option v = "%map_lookup"
+pub builtin val map_to_list : forall k v. Map k v -> List (k, v) = "%map_to_list"
+
 (* 5. Ordering and the standard contracts. *)
 pub type Ordering = LT | EQ | GT
 
