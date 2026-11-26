@@ -7,9 +7,11 @@ module C = Core_ast
 open Types
 
 type constructor = { scheme : Types.t; owner : Types.tcon_info; gadt : bool }
+type nominal_layout = Abstract | Record | Sum | Newtype
 
 type nominal = {
   info : Types.tcon_info;
+  layout : nominal_layout;
   constructors : (string * constructor) list;
   fields : (string * Types.t) list;
 }
@@ -823,6 +825,7 @@ type nominal_state = {
   ns_span : Span.t;
   ns_info : Types.tcon_info;
   ns_params : param list;
+  ns_layout : nominal_layout;
   ns_restricted : bool array;
   mutable ns_ctors : (string * constructor) list;
   mutable ns_fields : (string * Types.t) list;
@@ -843,7 +846,12 @@ type entry_state = Nominal_state of nominal_state | Alias_state of alias_state
 let entry_of_state = function
   | Nominal_state state ->
       Nominal
-        { info = state.ns_info; constructors = state.ns_ctors; fields = state.ns_fields }
+        {
+          info = state.ns_info;
+          layout = state.ns_layout;
+          constructors = state.ns_ctors;
+          fields = state.ns_fields;
+        }
   | Alias_state state ->
       let params = param_binders state.as_params in
       let body = match state.as_body with Some body -> body | None -> TRow_empty in
@@ -998,6 +1006,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_span = decl.C.span;
               ns_info = info;
               ns_params = params;
+              ns_layout = (match def.type_rhs with C.Record _ -> Record | C.Sum _ -> Sum);
               ns_restricted = restricted;
               ns_ctors = [];
               ns_fields = [];
@@ -1025,6 +1034,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_span = decl.C.span;
               ns_info = info;
               ns_params = params;
+              ns_layout = Newtype;
               ns_restricted = Array.make (List.length params) false;
               ns_ctors = [];
               ns_fields = [];
@@ -1076,6 +1086,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_span = decl.C.span;
               ns_info = info;
               ns_params = params;
+              ns_layout = Abstract;
               ns_restricted = Array.make (List.length params) false;
               ns_ctors = [];
               ns_fields = [];
@@ -1106,6 +1117,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_span = decl.C.span;
               ns_info = info;
               ns_params = params;
+              ns_layout = Abstract;
               ns_restricted = Array.make (List.length params) false;
               ns_ctors = [];
               ns_fields = [];
@@ -1131,6 +1143,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
               ns_span = decl.C.span;
               ns_info = info;
               ns_params = params;
+              ns_layout = Abstract;
               ns_restricted = Array.make (List.length params) false;
               ns_ctors = [];
               ns_fields = [];
@@ -1169,6 +1182,7 @@ let headers ~module_name ~is_stdlib ~imports (program : C.program) : checked_hea
                     ns_span = decl.C.span;
                     ns_info = info;
                     ns_params = [];
+                    ns_layout = Abstract;
                     ns_restricted = [||];
                     ns_ctors = [];
                     ns_fields = [];

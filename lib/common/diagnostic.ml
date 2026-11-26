@@ -1,7 +1,8 @@
 (** Structured lexical, syntactic and desugaring diagnostics with Grace rendering (source
     snippets, colours) as required by the spec. *)
 
-type phase = Lex | Parse | Desugar | Module | Kind | Type [@@deriving show, eq]
+type phase = Lex | Parse | Desugar | Module | Kind | Type | Pattern | Runtime
+[@@deriving show, eq]
 
 type t = { phase : phase; span : Span.t; message : string; source : string option }
 [@@deriving show, eq]
@@ -20,6 +21,8 @@ let phase_name = function
   | Module -> "module error"
   | Kind -> "kind error"
   | Type -> "type error"
+  | Pattern -> "pattern error"
+  | Runtime -> "runtime error"
 
 (* Grace's [Message.t] is documented to be ASCII and free of control
    characters; sources and names can contain arbitrary UTF-8, so normalise

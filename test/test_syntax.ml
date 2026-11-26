@@ -33,6 +33,8 @@ let phase_text = function
   | Diagnostic.Module -> "module"
   | Diagnostic.Kind -> "kind"
   | Diagnostic.Type -> "type"
+  | Diagnostic.Pattern -> "pattern"
+  | Diagnostic.Runtime -> "runtime"
 
 let check_phase expected diagnostic =
   Alcotest.check Alcotest.string "diagnostic phase" (phase_text expected)

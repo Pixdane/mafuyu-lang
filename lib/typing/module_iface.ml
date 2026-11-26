@@ -26,7 +26,13 @@ let create ~kinds ~types ~values ~patterns =
               match declaration.entry with
               | Kind.Nominal nominal when declaration.visibility = Core_ast.Public_opaque
                 ->
-                  ( Kind.Nominal { nominal with constructors = []; fields = [] },
+                  ( Kind.Nominal
+                      {
+                        nominal with
+                        layout = Kind.Abstract;
+                        constructors = [];
+                        fields = [];
+                      },
                     constructors
                   )
               | Kind.Nominal nominal ->

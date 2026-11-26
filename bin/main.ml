@@ -28,6 +28,10 @@ let desugar path =
 let files = Arg.(non_empty & pos_all string [] & info [] ~docv:"FILE")
 let check paths = Driver.check_modules paths |> print_result (fun _ -> ())
 
+let run paths =
+  Driver.run_modules ~print:print_string paths
+  |> print_result (fun value -> print_endline (Value.show value))
+
 let command =
   let parse_cmd =
     Cmd.v (Cmd.info "parse" ~doc:"Print the parsed surface AST.") Term.(const parse $ file)
@@ -42,11 +46,16 @@ let command =
   in
   let check_cmd =
     Cmd.v
-      (Cmd.info "check" ~doc:"Kind- and type-check one or more Mafuyu modules.")
+      (Cmd.info "check" ~doc:"Check kinds, types, and pattern coverage.")
       Term.(const check $ files)
   in
+  let run_cmd =
+    Cmd.v
+      (Cmd.info "run" ~doc:"Execute main in the last input module.")
+      Term.(const run $ files)
+  in
   Cmd.group
-    (Cmd.info "mafuyu" ~doc:"Mafuyu language frontend and static checker.")
-    [ parse_cmd; fmt_cmd; desugar_cmd; check_cmd ]
+    (Cmd.info "mafuyu" ~doc:"Mafuyu language frontend, checker, and interpreter.")
+    [ parse_cmd; fmt_cmd; desugar_cmd; check_cmd; run_cmd ]
 
 let () = exit (Cmd.eval' command)

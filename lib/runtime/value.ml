@@ -1,0 +1,321 @@
+(** Runtime values for the layer-1 interpreter.
+
+    Every compound node that carries a mutable [uid] is created through a smart
+    constructor that explicitly stores [uid = 0]. Copies produced by record or variant
+    operations are built as fresh nodes; functional record update syntax on a [value]
+    record is never used. Identifiers are never assigned during normal execution: only a
+    future safepoint may install a non-zero [uid] (see LANGUAGE_DESIGN.md §7.2). *)
+
+type 'a once_cell = 'a option Atomic.t * (unit -> 'a)
+(** A lock-free, idempotently published single-assignment slot. The thunk may run more
+    than once when domains race, but only the first successfully published result is
+    observable. *)
+
+let make_once thunk = (Atomic.make None, thunk)
+
+let force_once (cell, thunk) =
+  match Atomic.get cell with
+  | Some value -> value
+  | None -> (
+      let value = thunk () in
+      if Atomic.compare_and_set cell None (Some value) then value
+      else match Atomic.get cell with Some published -> published | None -> assert false
+    )
+
+(** Reserved type-evidence representation. Phase 1b never builds witnesses, so the
+    representation stays empty and abstract. *)
+module TypeRep : sig
+  type t
+end = struct
+  type t = |
+end
+
+type value =
+  | VUnit
+  | VBool of bool
+  | VInt of int
+  | VFloat of float
+  | VString of string
+  | VTuple of { mutable uid : int; elems : value array }
+  | VArray of value array
+  | VRef of value ref
+  | VRec of { mutable uid : int; fields : (int * value) array }
+  | VVariant of { mutable uid : int; tag : int; payload : value }
+  | VPolyVar of { mutable uid : int; sym : int; depth : int; payload : value }
+  | VFun1 of (value -> value)
+  | VFun2 of (value -> value -> value)
+  | VFun3 of (value -> value -> value -> value)
+  | VFun4 of (value -> value -> value -> value -> value)
+  | VFunN of (value array -> value)
+  | VDict of { supers : value once_cell array; methods : value array }
+  | VRowDict of (int * value) array
+  | VTypeRep of TypeRep.t
+  | VAny of {
+      mutable uid : int;
+      rep : TypeRep.t;
+      dicts : (int * value) array;
+      payload : value;
+    }
+  | VNative of exn
+
+type t = value
+
+exception Error of string
+(** Raised by runtime primitives when a value does not support the requested operation. *)
+
+(** Smart constructors for every [uid]-carrying node always start a fresh identity. *)
+
+let tuple elems = VTuple { uid = 0; elems }
+
+let compare_field_name (left, _) (right, _) =
+  String.compare (Symbol.name_of_id left) (Symbol.name_of_id right)
+
+let sorted_fields entries =
+  let fields = Array.map (fun (sym, value) -> (Symbol.id sym, value)) entries in
+  Array.stable_sort compare_field_name fields;
+  fields
+
+let record entries = VRec { uid = 0; fields = sorted_fields entries }
+let variant tag payload = VVariant { uid = 0; tag; payload }
+let poly sym payload = VPolyVar { uid = 0; sym = Symbol.id sym; depth = 0; payload }
+let any rep dicts payload = VAny { uid = 0; rep; dicts; payload }
+
+let field_index fields sym =
+  let name = Symbol.text sym in
+  let length = Array.length fields in
+  let rec lower lo hi =
+    if lo = hi then lo
+    else
+      let mid = lo + ((hi - lo) / 2) in
+      let candidate = Symbol.name_of_id (fst fields.(mid)) in
+      if String.compare candidate name < 0 then lower (mid + 1) hi else lower lo mid
+  in
+  let index = lower 0 length in
+  if index < length && fst fields.(index) = Symbol.id sym then index
+  else raise (Error (Printf.sprintf "record has no field '%s'" name))
+
+let field_at record_ sym depth =
+  match record_ with
+  | VRec { fields; _ } ->
+      let outer = field_index fields sym in
+      if depth = 0 then snd fields.(outer)
+      else if
+        depth > 0
+        && depth < Array.length fields - outer
+        && fst fields.(outer + depth) = Symbol.id sym
+      then snd fields.(outer + depth)
+      else
+        raise
+          (Error (Printf.sprintf "record has no slot %d for '%s'" depth (Symbol.text sym)))
+  | _ -> raise (Error "field access on a non-record value")
+
+let field record_ sym = field_at record_ sym 0
+
+(** Shadowing extension: freshly supplied fields precede base fields with the same name.
+    Names stay in stable UTF-8 byte order, and equal names keep source order. *)
+let extend record_ entries =
+  match record_ with
+  | VRec { fields; _ } ->
+      let fresh = sorted_fields entries in
+      let n = Array.length fresh and m = Array.length fields in
+      if n = 0 then VRec { uid = 0; fields }
+      else if m = 0 then VRec { uid = 0; fields = fresh }
+      else
+        let merged = Array.make (n + m) fresh.(0) in
+        let rec merge i j out =
+          if i = n then Array.blit fields j merged out (m - j)
+          else if j = m then Array.blit fresh i merged out (n - i)
+          else if compare_field_name fresh.(i) fields.(j) <= 0 then begin
+            merged.(out) <- fresh.(i);
+            merge (i + 1) j (out + 1)
+          end
+          else begin
+            merged.(out) <- fields.(j);
+            merge i (j + 1) (out + 1)
+          end
+        in
+        merge 0 0 0;
+        VRec { uid = 0; fields = merged }
+  | _ -> raise (Error "row extension on a non-record value")
+
+(** Overwrite the outermost slot for each named field, preserving the row shape. *)
+let update record_ entries =
+  match record_ with
+  | VRec { fields; _ } ->
+      let result = Array.copy fields in
+      Array.iter
+        (fun (sym, value) ->
+          let index = field_index fields sym in
+          result.(index) <- (Symbol.id sym, value)
+        )
+        entries;
+      VRec { uid = 0; fields = result }
+  | _ -> raise (Error "row update on a non-record value")
+
+(** Peel the outermost slot with the given name, leaving inner shadowing slots intact. *)
+let remove record_ sym =
+  match record_ with
+  | VRec { fields; _ } ->
+      let index = field_index fields sym in
+      let length = Array.length fields in
+      let remaining = Array.make (length - 1) fields.(0) in
+      Array.blit fields 0 remaining 0 index;
+      Array.blit fields (index + 1) remaining index (length - index - 1);
+      VRec { uid = 0; fields = remaining }
+  | _ -> raise (Error "row removal on a non-record value")
+
+let remove_fields record_ labels =
+  match labels with
+  | [] -> record_
+  | [ label ] -> remove record_ label
+  | _ -> (
+      match record_ with
+      | VRec { fields; _ } ->
+          let length = Array.length fields and count = List.length labels in
+          if count > length then raise (Error "record has too few fields to peel");
+          let compare left right =
+            String.compare (Symbol.text left) (Symbol.text right)
+          in
+          let remaining = Array.make (length - count) fields.(0) in
+          let rec copy from out = function
+            | [] -> Array.blit fields from remaining out (length - from)
+            | label :: labels ->
+                let index = max from (field_index fields label) in
+                if index >= length || fst fields.(index) <> Symbol.id label then
+                  raise
+                    (Error
+                       (Printf.sprintf "record has too few slots for '%s'"
+                          (Symbol.text label)
+                       )
+                    );
+                let kept = index - from in
+                Array.blit fields from remaining out kept;
+                copy (index + 1) (out + kept) labels
+          in
+          copy 0 0 (List.sort compare labels);
+          VRec { uid = 0; fields = remaining }
+      | _ -> raise (Error "row removal on a non-record value")
+    )
+
+let poly_matches sym = function
+  | VPolyVar { sym = actual; depth = 0; _ } -> actual = Symbol.id sym
+  | _ -> false
+
+(** The caller has already failed the exact outer tag test, so a matching outer shadow is
+    decremented and everything else passes through unchanged. *)
+let peel sym value =
+  match value with
+  | VPolyVar { sym = actual; depth; payload; _ } when actual = Symbol.id sym && depth > 0
+    ->
+      VPolyVar { uid = 0; sym = actual; depth = depth - 1; payload }
+  | _ -> value
+
+(** Re-inject an outer shadow for the given label, or pass the value through unchanged. *)
+let inject sym value =
+  match value with
+  | VPolyVar { sym = actual; depth; payload; _ } when actual = Symbol.id sym ->
+      VPolyVar { uid = 0; sym = actual; depth = depth + 1; payload }
+  | _ -> value
+
+let literal = function
+  | Core_ast.L_unit -> VUnit
+  | Core_ast.L_bool value -> VBool value
+  | Core_ast.L_int text -> (
+      try VInt (int_of_string text)
+      with Failure _ ->
+        raise (Error (Printf.sprintf "integer literal out of range: %s" text))
+    )
+  | Core_ast.L_float text -> (
+      try VFloat (float_of_string text)
+      with Failure _ -> raise (Error (Printf.sprintf "invalid float literal: %s" text))
+    )
+  | Core_ast.L_string text -> VString text
+
+(** Read the mutable identity of a compound node; scalar and leaf nodes report [0]. *)
+let uid = function
+  | VTuple { uid; _ } -> uid
+  | VRec { uid; _ } -> uid
+  | VVariant { uid; _ } -> uid
+  | VPolyVar { uid; _ } -> uid
+  | VAny { uid; _ } -> uid
+  | _ -> 0
+
+(** Install an identity on a compound node. Tests use this to prove that every operation
+    returns a fresh [uid = 0] node instead of inheriting an assigned identity. *)
+let set_uid value identity =
+  match value with
+  | VTuple node -> node.uid <- identity
+  | VRec node -> node.uid <- identity
+  | VVariant node -> node.uid <- identity
+  | VPolyVar node -> node.uid <- identity
+  | VAny node -> node.uid <- identity
+  | _ -> ()
+
+let show_float number =
+  if Float.is_integer number && Float.abs number < 1e16 then Printf.sprintf "%.1f" number
+  else string_of_float number
+
+let rec show_payload buffer payload =
+  match payload with
+  | VUnit -> ()
+  | payload ->
+      Buffer.add_char buffer '(';
+      show_into buffer payload;
+      Buffer.add_char buffer ')'
+
+and show_into buffer = function
+  | VUnit -> Buffer.add_string buffer "()"
+  | VBool flag -> Buffer.add_string buffer (if flag then "true" else "false")
+  | VInt number -> Buffer.add_string buffer (string_of_int number)
+  | VFloat number -> Buffer.add_string buffer (show_float number)
+  | VString text -> Buffer.add_string buffer text
+  | VTuple { elems; _ } ->
+      Buffer.add_char buffer '(';
+      Array.iteri
+        (fun index elem ->
+          if index > 0 then Buffer.add_string buffer ", ";
+          show_into buffer elem
+        )
+        elems;
+      Buffer.add_char buffer ')'
+  | VArray elems ->
+      Buffer.add_char buffer '[';
+      Array.iteri
+        (fun index elem ->
+          if index > 0 then Buffer.add_string buffer ", ";
+          show_into buffer elem
+        )
+        elems;
+      Buffer.add_char buffer ']'
+  | VRef _ -> Buffer.add_string buffer "<ref>"
+  | VRec { fields; _ } ->
+      Buffer.add_string buffer "#{";
+      if Array.length fields > 0 then Buffer.add_char buffer ' ';
+      Array.iteri
+        (fun index (name, value) ->
+          if index > 0 then Buffer.add_string buffer ", ";
+          Buffer.add_string buffer (Symbol.name_of_id name);
+          Buffer.add_string buffer " = ";
+          show_into buffer value
+        )
+        fields;
+      if Array.length fields > 0 then Buffer.add_char buffer ' ';
+      Buffer.add_char buffer '}'
+  | VVariant { tag; payload; _ } ->
+      Buffer.add_string buffer (Symbol.name_of_id tag);
+      show_payload buffer payload
+  | VPolyVar { sym; payload; _ } ->
+      Buffer.add_char buffer '`';
+      Buffer.add_string buffer (Symbol.name_of_id sym);
+      show_payload buffer payload
+  | VFun1 _ | VFun2 _ | VFun3 _ | VFun4 _ | VFunN _ -> Buffer.add_string buffer "<fun>"
+  | VDict _ -> Buffer.add_string buffer "<dict>"
+  | VRowDict _ -> Buffer.add_string buffer "<rowdict>"
+  | VTypeRep _ -> Buffer.add_string buffer "<typerep>"
+  | VAny _ -> Buffer.add_string buffer "<any>"
+  | VNative _ -> Buffer.add_string buffer "<fun>"
+
+let show value =
+  let buffer = Buffer.create 32 in
+  show_into buffer value;
+  Buffer.contents buffer

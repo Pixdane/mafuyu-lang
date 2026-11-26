@@ -1,9 +1,27 @@
 module C = Core_ast
+module D = Decision_ir
 module Names = Map.Make (String)
 module Name_set = Set.Make (String)
 
 type checked_module = { name : string; iface : Module_iface.t; typed : Typed_ast.program }
 type input = { name : string; filename : string; program : C.program }
+
+type lowering = {
+  scopes : (string, Pattern.scope) Hashtbl.t;
+  nominals : (int, Pattern.nominal) Hashtbl.t;
+  constructors : (int * string, Pattern.constructor) Hashtbl.t;
+  definitions : (D.global, Pattern.definition) Hashtbl.t;
+  mutable modules : D.modul list;
+}
+
+let make_lowering () =
+  {
+    scopes = Hashtbl.create 8;
+    nominals = Hashtbl.create 32;
+    constructors = Hashtbl.create 32;
+    definitions = Hashtbl.create 16;
+    modules = [];
+  }
 
 exception Module_error of Diagnostic.t
 
@@ -222,18 +240,21 @@ let imports ~interfaces program =
           )
        )
 
-let lookup_import imports selected get path =
+let lookup_import_with imports selected get =
   let find module_name name =
-    Option.bind (Names.find_opt module_name imports.qualified) (fun iface ->
-        get iface name
-    )
+    match Names.find_opt module_name imports.qualified with
+    | Some iface -> get module_name name iface
+    | None -> None
   in
-  match path with
+  function
   | [ name ] ->
       let module_name = Option.value (Names.find_opt name selected) ~default:"Core" in
       find module_name name
   | [ module_name; name ] -> find module_name name
   | _ -> None
+
+let lookup_import imports selected get =
+  lookup_import_with imports selected (fun _ name iface -> get iface name)
 
 let local_or ~current local fallback = function
   | [ name ] as path -> (
@@ -247,7 +268,145 @@ let freeze_export span name typ =
     type_fail span "public value %s has an unresolved weak type: %s" name (Types.show typ);
   Types.freeze typ
 
-let check_program ~name ~is_stdlib ~interfaces program =
+let register_nominals (lowering : lowering) name (headers : Kind.checked_headers) =
+  let rec arity n typ =
+    match Types.repr typ with
+    | Types.TForall (_, body) -> arity n body
+    | Types.TArrow (_, result) -> arity (n + 1) result
+    | _ -> n
+  in
+  List.iter
+    (fun (decl : Kind.declaration) ->
+      match decl.entry with
+      | Alias _ -> ()
+      | Nominal nominal ->
+          let layout = nominal.layout in
+          let constructors =
+            List.map
+              (fun (ctor, signature) ->
+                let qualified = name ^ "." ^ ctor in
+                let runtime : D.constructor =
+                  {
+                    tag = Symbol.id (Symbol.intern qualified);
+                    arity = arity 0 signature.Kind.scheme;
+                    name = qualified;
+                    erased = layout = Kind.Newtype;
+                  }
+                in
+                let entry : Pattern.constructor = { runtime; signature } in
+                Hashtbl.add lowering.constructors (nominal.info.stamp, ctor) entry;
+                entry
+              )
+              nominal.constructors
+          in
+          let entry : Pattern.nominal =
+            {
+              constructors;
+              fields = nominal.fields;
+              visibility = decl.visibility;
+              owner = name;
+              layout;
+            }
+          in
+          Hashtbl.add lowering.nominals nominal.info.stamp entry
+    )
+    headers.types
+
+let import_global imports selected get =
+  lookup_import_with imports selected (fun owner key iface ->
+      match get iface key with Some _ -> Some (owner, key) | None -> None
+  )
+
+let lower_program (lowering : lowering) ~name ~headers ~program ~imports ~env
+    ~lookup_local_value ~typed_patterns ~groups ~recursive ~typed_values ~skipped_builtin
+    =
+  register_nominals lowering name headers;
+  let resolve_value =
+    local_or ~current:name
+      (fun key -> Option.map (fun _ -> (name, key)) (lookup_local_value key))
+      (import_global imports imports.values Module_iface.find_value)
+  in
+  let scope : Pattern.scope =
+    {
+      resolve_value =
+        (function
+        | [ "Ref"; (("new" | "get" | "set") as op) ] as path -> (
+            match resolve_value path with
+            | Some _ as found -> found
+            | None -> Some ("Core", "ref_" ^ op)
+          )
+        | path -> resolve_value path
+        );
+      resolve_constructor =
+        (function
+        | ([ ctor ] | [ _; ctor ]) as path -> (
+            match env.Infer.lookup_constructor path with
+            | None -> None
+            | Some entry -> find lowering.constructors (entry.Kind.owner.stamp, ctor)
+          )
+        | _ -> None
+        );
+      resolve_pattern =
+        local_or ~current:name
+          (fun key -> Option.map (fun _ -> (name, key)) (find typed_patterns key))
+          (import_global imports imports.patterns Module_iface.find_pattern);
+    }
+  in
+  Hashtbl.add lowering.scopes name scope;
+  let builtins =
+    List.filter_map
+      (fun (decl : C.decl) ->
+        match decl.node with
+        | C.D_pattern (_, symbol, params, _, _) ->
+            let key = text symbol in
+            let entry = Option.get (env.Infer.lookup_pattern [ key ]) in
+            let definition : Pattern.definition =
+              {
+                params;
+                scheme = entry.pattern_scheme;
+                rhs = Hashtbl.find typed_patterns key;
+              }
+            in
+            Hashtbl.add lowering.definitions (name, key) definition;
+            None
+        | C.D_builtin (_, C.B_val (symbol, _, primitive)) ->
+            let key = text symbol in
+            if skipped_builtin key then None
+            else Some (D.Builtin ((name, key), primitive, decl.span))
+        | _ -> None
+      )
+      program
+  in
+  let context : Pattern.env =
+    {
+      current = name;
+      scope = Hashtbl.find lowering.scopes;
+      nominal = find lowering.nominals;
+      definition = Hashtbl.find lowering.definitions;
+    }
+  in
+  let lower key =
+    match find typed_values key with
+    | Some binding -> Pattern.lower context binding.Typed_ast.value
+    | None -> (
+        let definition = context.definition (name, key) in
+        match definition.rhs with
+        | Typed_ast.View (_, value) -> Pattern.lower context value
+        | Typed_ast.Synonym _ -> Pattern.lower_synonym context definition
+      )
+  in
+  let declarations =
+    builtins
+    @ List.map
+        (fun group ->
+          D.Bindings
+            (recursive group, List.map (fun key -> ((name, key), lower key)) group)
+        )
+        groups
+  in
+  lowering.modules <- { D.name; declarations } :: lowering.modules
+
+let check_program ~lowering ~name ~is_stdlib ~interfaces program =
   let imports = imports ~interfaces program in
   let import_kind = lookup_import imports imports.kinds Module_iface.find_kind in
   let import_type = lookup_import imports imports.types Module_iface.find_type in
@@ -270,19 +429,23 @@ let check_program ~name ~is_stdlib ~interfaces program =
             List.iter
               (fun (ctor, entry) -> Hashtbl.add constructors ctor entry)
               nominal.constructors;
-            if nominal.fields = [] then None else Some nominal
+            if nominal.layout = Kind.Record then Some nominal else None
         | Kind.Alias _ -> None
       )
       headers.types
   in
   let imported_records =
     Names.fold
-      (fun type_name modul acc ->
-        match import_type [ modul; type_name ] with
-        | Some (Kind.Nominal nominal) when nominal.fields <> [] -> nominal :: acc
-        | _ -> acc
+      (fun _ iface acc ->
+        List.fold_left
+          (fun acc (_, entry) ->
+            match entry with
+            | Kind.Nominal nominal when nominal.layout = Kind.Record -> nominal :: acc
+            | _ -> acc
+          )
+          acc (Module_iface.types iface)
       )
-      imports.types []
+      imports.qualified []
   in
   let values = Hashtbl.create 16 and patterns = Hashtbl.create 8 in
   let signatures = Hashtbl.create 16 and definitions = Hashtbl.create 16 in
@@ -370,10 +533,9 @@ let check_program ~name ~is_stdlib ~interfaces program =
     )
     definitions_order;
   let adjacent key = Hashtbl.find edges key in
+  let recursive = function [ key ] -> List.mem key (adjacent key) | _ -> true in
   let check_group group =
-    let recursive =
-      match group with [ key ] -> List.mem key (adjacent key) | _ -> true
-    in
+    let recursive = recursive group in
     let declarations = List.map (Hashtbl.find definitions) group in
     match declarations with
     | [ { C.node = C.D_pattern (_, symbol, params, annot, rhs); span } ]
@@ -404,7 +566,8 @@ let check_program ~name ~is_stdlib ~interfaces program =
             Hashtbl.add typed_values (text binding.name) binding
         )
   in
-  List.iter check_group (Scc.groups adjacent definitions_order);
+  let groups = Scc.groups adjacent definitions_order in
+  List.iter check_group groups;
   let exported_values = ref Names.empty in
   let export name span scheme =
     exported_values := Names.add name (freeze_export span name scheme) !exported_values
@@ -443,18 +606,24 @@ let check_program ~name ~is_stdlib ~interfaces program =
       ~values:(Names.bindings !exported_values)
       ~patterns:!exported_patterns
   in
+  Option.iter
+    (fun lowering ->
+      lower_program lowering ~name ~headers ~program ~imports ~env ~lookup_local_value
+        ~typed_patterns ~groups ~recursive ~typed_values ~skipped_builtin
+    )
+    lowering;
   { name; iface; typed }
 
-let check_sources sources =
+let with_source by_file (error : Diagnostic.t) =
+  match Names.find_opt (Span.file error.span) by_file with
+  | Some source -> Diagnostic.with_source source error
+  | None when String.equal (Span.file error.span) "stdlib/core.mf" ->
+      Diagnostic.with_source Stdlib_source.source error
+  | None -> error
+
+let check_sources_with ~lowering sources =
   let* inputs = indexed_sources sources in
   let by_file = Names.of_list sources in
-  let with_source (error : Diagnostic.t) =
-    match Names.find_opt (Span.file error.span) by_file with
-    | Some source -> Diagnostic.with_source source error
-    | None when String.equal (Span.file error.span) "stdlib/core.mf" ->
-        Diagnostic.with_source Stdlib_source.source error
-    | None -> error
-  in
   try
     let by_name = Hashtbl.create (List.length inputs) in
     List.iter
@@ -499,12 +668,15 @@ let check_sources sources =
         order
     in
     let* core = Frontend.load_stdlib () in
-    let core = check_program ~name:"Core" ~is_stdlib:true ~interfaces:Names.empty core in
+    let core =
+      check_program ~lowering ~name:"Core" ~is_stdlib:true ~interfaces:Names.empty core
+    in
     let _, checked =
       List.fold_left
         (fun (interfaces, acc) input ->
           let checked =
-            check_program ~name:input.name ~is_stdlib:false ~interfaces input.program
+            check_program ~lowering ~name:input.name ~is_stdlib:false ~interfaces
+              input.program
           in
           (Names.add input.name checked.iface interfaces, checked :: acc)
         )
@@ -512,12 +684,31 @@ let check_sources sources =
         ordered
     in
     Ok (List.rev checked)
-  with Module_error error | Kind.Error error | Infer.Error error ->
-    Error (with_source error)
+  with
+  | Module_error error | Kind.Error error | Infer.Error error | Pattern.Error error ->
+    Error (with_source by_file error)
 
-let check_modules filenames =
+let typecheck_sources = check_sources_with ~lowering:None
+let check_sources sources = check_sources_with ~lowering:(Some (make_lowering ())) sources
+
+let compile_sources sources =
+  let lowering = make_lowering () in
+  let* _ = check_sources_with ~lowering:(Some lowering) sources in
+  Ok (List.rev_map Anf.lower lowering.modules)
+
+let run_sources ?print ?entry sources =
+  match (entry, List.fold_left (fun _ (file, _) -> Some file) None sources) with
+  | _, None ->
+      Error (Diagnostic.make Diagnostic.Module (Span.initial "") "no source modules")
+  | entry, Some path ->
+      let entry = Option.value entry ~default:(module_name path) in
+      let* modules = compile_sources sources in
+      Eval.run ?print ~entry modules
+      |> Result.map_error (with_source (Names.of_list sources))
+
+let read_sources filenames =
   let rec loop acc = function
-    | [] -> check_sources (List.rev acc)
+    | [] -> Ok (List.rev acc)
     | filename :: rest -> (
         match Frontend.read_file filename with
         | source -> loop ((filename, source) :: acc) rest
@@ -526,3 +717,11 @@ let check_modules filenames =
       )
   in
   loop [] filenames
+
+let check_modules filenames =
+  let* sources = read_sources filenames in
+  check_sources sources
+
+let run_modules ?print ?entry filenames =
+  let* sources = read_sources filenames in
+  run_sources ?print ?entry sources

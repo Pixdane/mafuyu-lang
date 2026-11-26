@@ -1,6 +1,6 @@
 (* Phase 1a acceptance suite (IMPLEMENTATION_SPEC.md §4).
 
-   The suite drives the in-memory multi-module checker ([Driver.check_sources])
+   The suite drives the in-memory type checker ([Driver.typecheck_sources])
    and a small number of kernel-level invariants that are easier to state
    directly ([Types] / [Unify]).  Source snippets use only Phase 1a syntax: no
    top-level [rec]/[and]; recursive groups are recovered by the driver's SCC
@@ -22,9 +22,11 @@ let phase_name = function
   | Diagnostic.Module -> "module"
   | Diagnostic.Kind -> "kind"
   | Diagnostic.Type -> "type"
+  | Diagnostic.Pattern -> "pattern"
+  | Diagnostic.Runtime -> "runtime"
 
 let check_sources sources =
-  match Driver.check_sources sources with
+  match Driver.typecheck_sources sources with
   | Ok modules -> modules
   | Error diagnostic ->
       Alcotest.failf "expected success, got a %s diagnostic:\n%s"
@@ -32,7 +34,7 @@ let check_sources sources =
         (rendered diagnostic)
 
 let check_error ?(phases = []) sources =
-  match Driver.check_sources sources with
+  match Driver.typecheck_sources sources with
   | Ok modules ->
       let names =
         modules
@@ -648,7 +650,9 @@ pub let make (n : Int) : Secret = { hidden = n }
   | Some (Kind.Nominal nominal) ->
       Alcotest.check Alcotest.bool "opaque constructors are erased" true
         (nominal.constructors = []);
-      Alcotest.check Alcotest.bool "opaque fields are erased" true (nominal.fields = [])
+      Alcotest.check Alcotest.bool "opaque fields are erased" true (nominal.fields = []);
+      Alcotest.check Alcotest.bool "opaque layout is abstract" true
+        (nominal.layout = Kind.Abstract)
   | Some (Kind.Alias _) -> Alcotest.fail "opaque type exported as an alias"
   | None -> Alcotest.fail "opaque type name must stay exported"
 
