@@ -1,10 +1,10 @@
 (** Static validation of [D_trait] contracts and global [D_impl] instances.
 
     This module deliberately contains no dictionary construction and no constraint solver:
-    Phase 2a only checks declaration shapes, global coherence (including the cross-module
-    table supplied by the driver), functional dependencies, the binary Paterson measure
-    and the static purity rules of LANGUAGE_DESIGN §4.1–§4.3.2. The validated metadata is
-    returned so [Module_iface] and the phase 2b solver can reuse it. *)
+    it validates declaration shapes, global coherence (including the cross-module table
+    supplied by the driver), functional dependencies, the binary Paterson measure and the
+    static purity rules of LANGUAGE_DESIGN §4.1–§4.3.2. The validated metadata is returned
+    so {!Module_iface} and {!Solver} can reuse it. *)
 
 module C = Core_ast
 open Types
@@ -1396,7 +1396,7 @@ let check ~env ~types ~is_root ~prior_traits ~prior_instances ~module_name progr
 (* Generated instances (newtype deriving)                              *)
 (* ------------------------------------------------------------------ *)
 
-(** Validate an instance synthesized by [Deriving.generate] with the same Phase 2a
+(** Validate an instance synthesized by [Deriving.generate] with the same
     premises/coherence contract applied to an explicit [D_impl]. The driver supplies the
     already-accepted local instances and the prior-module table in [existing]; this
     function does not mutate any global registry. *)

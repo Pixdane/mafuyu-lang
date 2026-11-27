@@ -1005,7 +1005,7 @@ let test_proto_dictionaries_are_id_ordered () =
 let case name fn = Alcotest.test_case name `Quick fn
 
 let () =
-  Alcotest.run "phase3a"
+  Alcotest.run "mafuyu reflection-any"
     [
       ( "typerep",
         [

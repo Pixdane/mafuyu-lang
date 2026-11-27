@@ -71,11 +71,11 @@ let rec is_zero_slot_constraint = function
       && List.for_all is_zero_slot_constraint premises
 
 (** Reflect a ground type into the exact runtime [TypeRep] construction. Only closed
-    shapes accepted by the Phase 3a domain are produced here: nominal heads, applications,
-    arrows/tuples (encoded through the shared reserved constructor identities), closed
-    type rows and closed protocol rows. Protocol rows are closed by [Kind] before this is
-    called, so any surviving variable is a hard internal error rather than a lossy
-    pseudo-identity. *)
+    shapes accepted by the reflection domain are produced here: nominal heads,
+    applications, arrows/tuples (encoded through the shared reserved constructor
+    identities), closed type rows and closed protocol rows. Protocol rows are closed by
+    [Kind] before this is called, so any surviving variable is a hard internal error
+    rather than a lossy pseudo-identity. *)
 let rec reflect_ground typ =
   match Types.repr typ with
   | Types.TCon info -> Ev_typerep_con (Reflection.identity info)

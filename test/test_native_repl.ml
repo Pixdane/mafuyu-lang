@@ -538,7 +538,7 @@ let test_cli_native_run_and_repl () =
   in
   if not (Sys.file_exists executable) then
     Alcotest.failf "missing CLI executable at %s" executable;
-  let source_file = Filename.temp_file "mafuyu_phase4b" ".mf" in
+  let source_file = Filename.temp_file "mafuyu_native_repl" ".mf" in
   Fun.protect
     ~finally:(fun () -> try Sys.remove source_file with Sys_error _ -> ())
     (fun () ->
@@ -584,7 +584,7 @@ let test_cli_native_run_and_repl () =
 (* ------------------------------------------------------------------ *)
 
 let () =
-  Alcotest.run "phase4b"
+  Alcotest.run "mafuyu native-repl"
     [
       ( "t7",
         [

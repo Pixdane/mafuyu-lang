@@ -1,4 +1,4 @@
-(** Internal type kernel for Phase 1a.
+(** Internal type kernel.
 
     The representation is deliberately explicit: unbound metavariables carry their kind
     and Rémy level, quantified variables are first-class binders, branch-local rigid

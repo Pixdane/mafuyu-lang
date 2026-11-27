@@ -5,41 +5,42 @@
  (deps ../stdlib/core.mf))
 
 (test
- (name test_phase1a)
- (modules test_phase1a)
+ (name test_typing)
+ (modules test_typing)
  (libraries mafuyu_lang alcotest))
 
 (test
- (name test_phase1b)
- (modules test_phase1b)
+ (name test_runtime)
+ (modules test_runtime)
  (libraries mafuyu_lang alcotest))
 
 (test
- (name test_phase2a)
- (modules test_phase2a)
+ (name test_coercible_traits)
+ (modules test_coercible_traits)
  (libraries mafuyu_lang alcotest))
 
 (test
- (name test_phase2b)
- (modules test_phase2b)
+ (name test_contracts)
+ (modules test_contracts)
  (libraries mafuyu_lang alcotest))
 
 (test
- (name test_phase3a)
- (modules test_phase3a)
+ (name test_reflection_any)
+ (modules test_reflection_any)
  (libraries mafuyu_lang alcotest))
 
 (test
- (name test_phase3b)
- (modules test_phase3b)
+ (name test_open_dispatch)
+ (modules test_open_dispatch)
  (libraries mafuyu_lang alcotest))
 
 (test
- (name test_phase4a)
+ (name test_hot_reload)
+ (modules test_hot_reload)
  (libraries mafuyu_lang alcotest))
 
 (test
- (name test_phase4b)
- (modules test_phase4b)
+ (name test_native_repl)
+ (modules test_native_repl)
  (libraries mafuyu_lang alcotest unix)
  (deps ../bin/main.exe))

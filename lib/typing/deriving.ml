@@ -1,4 +1,4 @@
-(** Complete [newtype] deriving for the Phase 2b contract system.
+(** Complete [newtype] deriving for the contract system.
 
     For every [newtype N p1..pm = Con Rhs deriving (P1..Pk)] this module validates the
     Generalized Newtype Deriving rules of LANGUAGE_DESIGN §2.3 and returns the generated
@@ -7,8 +7,8 @@
     The module deliberately produces no runtime dictionaries: the driver lowers the
     returned pairs into GND forwarding stubs. The only external constraint machinery it
     uses is the shared one-way matcher {!Solver.match_types} (to reduce the bottom goal
-    through the global instance table) and the Phase 2a [Coercible] proof search (to
-    validate every derived method type).
+    through the global instance table) and the {!Coercible} proof search (to validate
+    every derived method type).
 
     All failures are raised as [Trait_check.Error] so the existing driver diagnostic
     handling needs no extra exception case. *)

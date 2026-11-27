@@ -976,7 +976,7 @@ let module_cases =
   ]
 
 let () =
-  Alcotest.run "phase1b"
+  Alcotest.run "mafuyu runtime"
     [
       ("T6", t6_cases);
       ("T7", t7_cases);

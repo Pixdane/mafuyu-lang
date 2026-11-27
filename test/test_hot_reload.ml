@@ -319,7 +319,7 @@ pub let main () : Bool = set_mem C items
         (contains "collides" (Diagnostic.render diagnostic))
 
 let () =
-  Alcotest.run "phase4a"
+  Alcotest.run "mafuyu hot-reload"
     [
       ( "hot-reload",
         [

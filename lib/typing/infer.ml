@@ -2,9 +2,9 @@
     checking, whole-program value restriction, GADT branch refinement and Leijen-style row
     records/variants.
 
-    Phase 1a deliberately keeps the surface syntax: the result is a {!Typed_ast} tree in
-    which every expression and pattern node carries the resolved {!Types.t}. There is no
-    lowering, exhaustiveness analysis or constraint solving here. *)
+    Inference preserves the surface AST structure: the result is a {!Typed_ast} tree in
+    which every expression and pattern node carries its resolved {!Types.t} and evidence
+    slots for downstream pattern compilation and lowering. *)
 
 type pattern_entry = { pattern_scheme : Types.t; bidirectional : bool }
 
@@ -2793,7 +2793,7 @@ let check_pattern env span params result result_rhs =
       )
 
 (* ------------------------------------------------------------------ *)
-(* Open multiple dispatch (Phase 3b)                                   *)
+(* Open multiple dispatch                                              *)
 (* ------------------------------------------------------------------ *)
 
 type open_layout = {

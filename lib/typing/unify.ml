@@ -1,4 +1,4 @@
-(** Unification for the Phase 1a type kernel.
+(** Unification for the internal type kernel.
 
     Two properties are load bearing here:
 

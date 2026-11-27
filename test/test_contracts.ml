@@ -82,7 +82,7 @@ let check_int expected value =
 (* Kernel fixtures for the direct solver tests                         *)
 (* ------------------------------------------------------------------ *)
 
-let kernel_span = Span.initial "phase2b-kernel.mf"
+let kernel_span = Span.initial "contracts-kernel.mf"
 
 let con ?(origin = "Test") ?(roles = []) name kind =
   let variances = List.map (fun _ -> Types.Invariant) roles in
@@ -1002,7 +1002,7 @@ let test_persist_marker_survives_opaque_export () =
 let case name fn = Alcotest.test_case name `Quick fn
 
 let () =
-  Alcotest.run "phase2b"
+  Alcotest.run "mafuyu contracts"
     [
       ( "dispatch-supers",
         [

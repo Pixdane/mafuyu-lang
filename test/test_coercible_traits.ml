@@ -1320,7 +1320,7 @@ let test_map_constructors_reaches_constraints () =
 let case name fn = Alcotest.test_case name `Quick fn
 
 let () =
-  Alcotest.run "phase2a"
+  Alcotest.run "mafuyu coercible-traits"
     [
       ( "variance-roles",
         [

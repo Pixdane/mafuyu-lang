@@ -1,4 +1,4 @@
-(** Static machinery for open multiple dispatch (Phase 3b).
+(** Static machinery for open multiple dispatch.
 
     A dispatch node is a tuple of first-order type patterns, one per dispatched type
     dimension. Patterns are alpha-canonical: [TP_var] indices are assigned by first

@@ -732,7 +732,7 @@ pub let ref_set_value (r : Ref Int) (v : Int) : Unit = ref_set r v
 
 let test_check_modules_reads_files () =
   let source = "pub let identity (x : Int) : Int = x\n" in
-  let path = Filename.temp_file "mafuyu_phase1a" ".mf" in
+  let path = Filename.temp_file "mafuyu_typing" ".mf" in
   Fun.protect
     ~finally:(fun () -> try Sys.remove path with Sys_error _ -> ())
     (fun () ->
@@ -1079,7 +1079,7 @@ let unify_cases =
   ]
 
 let () =
-  Alcotest.run "mafuyu phase1a"
+  Alcotest.run "mafuyu typing"
     [
       ("t5", t5_cases);
       ("t6", t6_cases);
