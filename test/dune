@@ -37,3 +37,9 @@
 (test
  (name test_phase4a)
  (libraries mafuyu_lang alcotest))
+
+(test
+ (name test_phase4b)
+ (modules test_phase4b)
+ (libraries mafuyu_lang alcotest unix)
+ (deps ../bin/main.exe))

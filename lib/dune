@@ -3,7 +3,15 @@
 (library
  (name mafuyu_lang)
  (public_name mafuyu-lang)
- (libraries containers sedlex pprint grace grace.ansi_renderer)
+ (libraries
+  containers
+  sedlex
+  pprint
+  grace
+  grace.ansi_renderer
+  unix
+  dynlink
+  linenoise)
  (private_modules Token_stream Stdlib_source)
  (preprocess
   (pps sedlex.ppx ppx_deriving.show ppx_deriving.eq)))
