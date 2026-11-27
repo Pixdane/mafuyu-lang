@@ -2,7 +2,7 @@
  (name test_syntax)
  (modules test_syntax)
  (libraries mafuyu_lang alcotest qcheck qcheck-alcotest)
- (deps ../stdlib/core.mf))
+ (deps ../../stdlib/core.mf))
 
 (test
  (name test_typing)

@@ -19,7 +19,7 @@
 (rule
  (target stdlib_source.ml)
  (deps
-  (:source ../stdlib/core.mf))
+  (:source ../../stdlib/core.mf))
  (action
   (with-stdout-to
    %{target}

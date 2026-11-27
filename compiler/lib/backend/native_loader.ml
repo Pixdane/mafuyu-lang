@@ -53,16 +53,20 @@ let protect_entry thunk =
 let is_directory path = try Sys.is_directory path with Sys_error _ -> false
 
 (* The dune layout puts the wrapped library's interfaces next to each other:
-     _build/default/lib/.mafuyu_lang.objs/byte
-     _build/default/lib/.mafuyu_lang.objs/native
-   Both the CLI ([_build/default/bin/main.exe]) and the test executables
-   ([_build/default/test/*.exe]) sit below [_build/default]. *)
-let artifacts root =
-  let library = Filename.concat root "lib" in
+     _build/default/compiler/lib/.mafuyu_lang.objs/byte
+     _build/default/compiler/lib/.mafuyu_lang.objs/native
+   Both the CLI ([_build/default/compiler/bin/main.exe]) and the test executables
+   ([_build/default/compiler/test/*.exe]) sit below [_build/default/compiler]. *)
+let artifacts_in library =
   let objects = Filename.concat library ".mafuyu_lang.objs" in
   let byte = Filename.concat objects "byte" in
   let native = Filename.concat objects "native" in
   if is_directory byte && is_directory native then Some (byte, native) else None
+
+let artifacts root =
+  match artifacts_in (Filename.concat root "lib") with
+  | Some _ as found -> found
+  | None -> artifacts_in (Filename.concat (Filename.concat root "compiler") "lib")
 
 let absolute path =
   if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path else path

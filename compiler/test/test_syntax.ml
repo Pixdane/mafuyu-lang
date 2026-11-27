@@ -1071,13 +1071,13 @@ let test_stdlib_direct_bootstrap () =
       Alcotest.failf "embedded stdlib bootstrap failed:\n%s" (rendered diagnostic)
 
 let test_stdlib_file_bootstrap () =
-  match Frontend.parse_file "../stdlib/core.mf" with
+  match Frontend.parse_file "../../stdlib/core.mf" with
   | Error diagnostic ->
       Alcotest.failf "parse_file stdlib failed:\n%s" (rendered diagnostic)
   | Ok surface -> (
       let core = desugar_ok ~is_stdlib:true surface in
       check_stdlib_program core;
-      match Frontend.load_stdlib ~path:"../stdlib/core.mf" () with
+      match Frontend.load_stdlib ~path:"../../stdlib/core.mf" () with
       | Error diagnostic ->
           Alcotest.failf "load_stdlib ~path failed:\n%s" (rendered diagnostic)
       | Ok loaded ->
