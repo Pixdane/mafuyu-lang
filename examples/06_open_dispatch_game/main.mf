@@ -1,0 +1,21 @@
+(* main.mf: Root application with an atomic override on (Asteroid, Spaceship). *)
+
+use Entities { Asteroid, Spaceship }
+use Physics { collide }
+use Plugin_comet { Comet }
+
+override Physics.collide =
+  | (type Asteroid, { mass = 0 }, type Spaceship, _) -> "harmless-dust"
+  | (type Asteroid, _,            type Spaceship, _) -> "critical-hit"
+
+pub let main (_ : Unit) : Unit =
+  let dust : Asteroid = { mass = 0 } in
+  let rock : Asteroid = { mass = 50 } in
+  let ship : Spaceship = { shield = 100 } in
+  let comet : Comet = { ice = 30 } in
+  Core.print (collide dust ship);  Core.print " | ";
+  Core.print (collide rock ship);  Core.print " | ";
+  Core.print (collide comet ship); Core.print " | ";
+  Core.print (collide comet comet); Core.print " | ";
+  Core.print (collide 1 2);        Core.print " | ";
+  Core.print (collide 1 "hi");     Core.print "\n"

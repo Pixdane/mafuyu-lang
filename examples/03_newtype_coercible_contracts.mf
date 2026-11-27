@@ -1,0 +1,58 @@
+(* 03_newtype_coercible_contracts.mf
+ * Zero-cost newtypes, Generalized Newtype Deriving, Coercible strategy switching,
+ * Set/Map containers, and Fix f with quantified constraints.
+ *)
+
+pub newtype UserId = UserId Int deriving (Eq, Ord, Show)
+
+(* Reverse ordering strategy via zero-cost newtype + Core.coerce. *)
+pub newtype Desc a = Desc a deriving (Eq, Show)
+
+impl (Ord a) => Ord (Desc a) = {
+  compare = fun l r ->
+    let x : a = Core.coerce l in
+    let y : a = Core.coerce r in
+    match Core.compare x y with
+    | LT -> GT
+    | EQ -> EQ
+    | GT -> LT
+}
+
+(* Recursive functor fixed-point using a quantified constraint (O(1) once_cell dictionary). *)
+pub type Fix (f : Type -> Type) = In (f (Fix f))
+pub type TreeF +a = Leaf Int | Branch a a
+
+impl (Eq a) => Eq (TreeF a) = {
+  eq = fun l r ->
+    match (l, r) with
+    | (Leaf a, Leaf b) -> a == b
+    | (Branch l1 r1, Branch l2 r2) ->
+        if Core.eq l1 l2 then Core.eq r1 r2 else false
+    | _ -> false
+}
+
+impl (forall a. Eq a => Eq (f a)) => Eq (Fix f) = {
+  eq = fun l r ->
+    match (l, r) with
+    | (In x, In y) -> Core.eq x y
+}
+
+pub let main (_ : Unit) : Unit =
+  let u1 : UserId = Core.coerce 10 in
+  let u2 : UserId = Core.coerce 20 in
+  let users = Core.set_insert u2 (Core.set_insert u1 (Core.set_empty ())) in
+  Core.print "has u1 = ";
+  Core.print (Core.show (Core.set_mem u1 users));
+
+  (* Zero-cost coerce to Desc Int flips ordering without allocating. *)
+  let d1 : Desc Int = Core.coerce 10 in
+  let d2 : Desc Int = Core.coerce 20 in
+  let desc_lt = match Core.compare d2 d1 with | LT -> true | _ -> false in
+  Core.print ", Desc 20 < Desc 10 = ";
+  Core.print (Core.show desc_lt);
+
+  let t1 : Fix TreeF = In (Branch (In (Leaf 1)) (In (Leaf 2))) in
+  let t2 : Fix TreeF = In (Branch (In (Leaf 1)) (In (Leaf 2))) in
+  Core.print ", Fix TreeF eq = ";
+  Core.print (Core.show (Core.eq t1 t2));
+  Core.print "\n"

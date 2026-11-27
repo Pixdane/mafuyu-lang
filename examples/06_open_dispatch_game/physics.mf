@@ -1,0 +1,13 @@
+(* physics.mf: Open multiple-dispatch collision matrix. *)
+
+use Entities { Asteroid, Spaceship }
+
+pub val collide : forall a b. (TypeRep a, TypeRep b) => a -> b -> String
+pub open collide x y : String =
+  match (type a, x, type b, y) with
+  | (type Asteroid,  { mass = 0 }, type Spaceship, _) -> "graze"
+  | (type Asteroid,  _,            type Spaceship, _) -> "damage"
+  | (type Asteroid,  _,            type Asteroid,  _) -> "merge"
+  | (type Spaceship, _,            type Spaceship, _) -> "dock"
+  | forall t. (type t, _,          type t,         _) -> "same-type-bounce"
+  | (_,              _,            _,              _) -> "pass-through"

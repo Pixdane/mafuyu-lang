@@ -1,0 +1,47 @@
+(* 02_row_polymorphism.mf
+ * Leijen scoped-label row records, polymorphic variants with explicit peel (-`Tag),
+ * and RowFields-driven Eq/Ord/Show derivation.
+ *)
+
+(* Polymorphic record operations preserve arbitrary unknown tail rows. *)
+let add_version (rec_val : Rec r) : Rec { version : Int | r } =
+  #{ version = 2 | rec_val }
+
+let bump_version (rec_val : Rec { version : Int | r }) : Rec { version : Int | r } =
+  #{ rec_val with version = rec_val.version + 1 }
+
+let drop_secret (rec_val : Rec { secret : String | r }) : Rec r =
+  #{ rec_val \ secret }
+
+(* Explicit variant peel (-`Retry) handles one tag and narrows the remaining row. *)
+let handle_retry (ev : Variant { Retry : Int | r }) : Variant { Handled : String | r } =
+  match ev with
+  | `Retry n -> `Handled (Core.show n)
+  | -`Retry rest -> +`Handled rest
+
+pub let main (_ : Unit) : Unit =
+  let base = #{ name = "mafuyu", secret = "top-secret" } in
+  let public_rec = bump_version (add_version (drop_secret base)) in
+  Core.print "record = ";
+  Core.print (Core.show public_rec);
+  Core.print "\n";
+
+  (* Shadowed fields: Eq compares all slots, Show prints only the outermost visible slot. *)
+  let shadowed_a = #{ x = 1 | #{ x = 2 } } in
+  let shadowed_b = #{ x = 1 | #{ x = 3 } } in
+  Core.print "shadowed show = ";
+  Core.print (Core.show shadowed_a);
+  Core.print ", eq = ";
+  Core.print (Core.show (Core.eq shadowed_a shadowed_b));
+  Core.print "\n";
+
+  (* Polymorphic variant peel + RowFields Show. *)
+  let ev1 : Variant { Retry : Int, Fatal : String } = `Retry 3 in
+  let ev2 : Variant { Retry : Int, Fatal : String } = `Fatal "boom" in
+  let r1 = handle_retry ev1 in
+  let r2 = handle_retry ev2 in
+  Core.print "handled = ";
+  Core.print (Core.show r1);
+  Core.print " | ";
+  Core.print (Core.show r2);
+  Core.print "\n"

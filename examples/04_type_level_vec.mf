@@ -1,0 +1,45 @@
+(* 04_type_level_vec.mf
+ * Closed inductive kind Nat, functional dependency NatAdd | m n -> s,
+ * length-indexed Vec n a, and exhaustive closed-kind TypeRep reflection.
+ *)
+
+pub kind Nat = Zero | Succ Nat
+
+pub type Vec (n : Nat) a =
+  | VNil  : forall a. Vec Zero a
+  | VCons : forall (m : Nat) a. a -> Vec m a -> Vec (Succ m) a
+
+pub trait NatAdd (m : Nat) (n : Nat) (s : Nat) | m n -> s = {
+  vconcat : forall a. Vec m a -> Vec n a -> Vec s a
+}
+
+impl NatAdd Zero n n = {
+  vconcat = fun _ ys -> ys
+}
+
+impl (NatAdd m n s) => NatAdd (Succ m) n (Succ s) = {
+  vconcat = fun xs ys ->
+    match xs with
+    | VCons h t -> VCons h (vconcat t ys)
+}
+
+pub val vlength : forall (n : Nat) a. Vec n a -> Int
+pub let vlength v =
+  match v with
+  | VNil -> 0
+  | VCons _ rest -> 1 + vlength rest
+
+(* Closed-kind reflection: Nat is closed, so no wildcard `_` branch is needed! *)
+pub val replicate : forall (n : Nat) a. TypeRep n => a -> Vec n a
+pub let replicate x =
+  match type n with
+  | type Zero -> VNil
+  | forall (k : Nat). type (Succ k) -> VCons x (replicate x)
+
+pub let main (_ : Unit) : Unit =
+  let v2 : Vec (Succ (Succ Zero)) Int = replicate 7 in
+  let v3 : Vec (Succ (Succ (Succ Zero))) Int = replicate 9 in
+  let v5 = vconcat v2 v3 in
+  Core.print "len(v2 ++ v3) = ";
+  Core.print (Core.show (vlength v5));
+  Core.print "\n"

@@ -1,0 +1,4 @@
+(* entities.mf: Base game entities shared across collision modules. *)
+
+pub type Asteroid  = { mass : Int }
+pub type Spaceship = { shield : Int }

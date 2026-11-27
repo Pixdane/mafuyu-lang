@@ -1,0 +1,61 @@
+(* 05_heterogeneous_any_scene.mf
+ * Persistent heterogeneous scene graph using Any { Render, Tick | r },
+ * polymorphic unpacking + repacking, and injective TypeId checks.
+ *)
+
+pub trait Render a = { render : a -> String }
+pub trait Tick a = { tick : a -> a }
+
+pub type Player = { name : String, hp : Int }
+pub type Enemy  = { kind_name : String, x : Int }
+
+impl Render Player = {
+  render = fun p -> Core.show p.name
+}
+impl Tick Player = {
+  tick = fun p -> { name = p.name, hp = p.hp + 1 }
+}
+
+impl Render Enemy = {
+  render = fun e -> Core.show e.kind_name
+}
+impl Tick Enemy = {
+  tick = fun e -> { kind_name = e.kind_name, x = e.x - 1 }
+}
+
+(* Polymorphic repack: preserves any unknown tail traits `r` without losing dictionaries. *)
+pub val tick_entity : forall (r : Traits). Any { Tick | r } -> Any { Tick | r }
+pub let tick_entity item =
+  match item with
+  | forall t. Any (type t, x) -> Core.pack (tick x)
+
+pub val render_entity : forall (r : Traits). Any { Render | r } -> String
+pub let render_entity item =
+  match item with
+  | forall t. Any (type t, x) -> render x
+
+let render_all (xs : List (Any { Render, Tick })) : Unit =
+  match xs with
+  | Nil -> ()
+  | Cons head tail ->
+      Core.print (render_entity head);
+      Core.print " ";
+      render_all tail
+
+let tick_all (xs : List (Any { Render, Tick })) : List (Any { Render, Tick }) =
+  match xs with
+  | Nil -> Nil
+  | Cons head tail -> Cons (tick_entity head) (tick_all tail)
+
+pub let main (_ : Unit) : Unit =
+  let p : Player = { name = "Hero", hp = 100 } in
+  let e : Enemy = { kind_name = "Slime", x = 10 } in
+  let scene : List (Any { Render, Tick }) =
+    Cons (Core.pack p) (Cons (Core.pack e) Nil)
+  in
+  let next_scene = tick_all scene in
+  Core.print "distinct TypeId = ";
+  Core.print (Core.show (Core.neq (type Player) (type Enemy)));
+  Core.print ", scene = ";
+  render_all next_scene;
+  Core.print "\n"

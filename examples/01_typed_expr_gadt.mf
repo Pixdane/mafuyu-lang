@@ -1,0 +1,43 @@
+(* 01_typed_expr_gadt.mf
+ * Type-safe expression evaluator using GADTs, polymorphic recursion,
+ * LYG unreachable-branch elimination, and a total view pattern.
+ *)
+
+pub type Expr a =
+  | LitInt  : Int -> Expr Int
+  | LitBool : Bool -> Expr Bool
+  | Add     : Expr Int -> Expr Int -> Expr Int
+  | EqInt   : Expr Int -> Expr Int -> Expr Bool
+  | If      : forall a. Expr Bool -> Expr a -> Expr a -> Expr a
+
+pub val eval : forall a. Expr a -> a
+pub let eval expr =
+  match expr with
+  | LitInt n -> n
+  | LitBool b -> b
+  | Add l r -> eval l + eval r
+  | EqInt l r -> eval l == eval r
+  | If cond yes no -> if eval cond then eval yes else eval no
+
+(* Total view pattern: evaluated once per scrutinee, exhaustive via closed polymorphic variant. *)
+pub pattern Parity x =
+  view n ->
+    ((if (n / 2) * 2 == n then `Even (n / 2) else `Odd n) : Variant { Even : Int, Odd : Int })
+
+let describe_number (n : Int) : String =
+  match n with
+  | Parity (`Even _) -> "even"
+  | Parity (`Odd _) -> "odd"
+
+pub let main (_ : Unit) : Unit =
+  let prog : Expr Int =
+    If (EqInt (Add (LitInt 19) (LitInt 23)) (LitInt 42))
+      (Add (LitInt 40) (LitInt 2))
+      (LitInt 0)
+  in
+  let result = eval prog in
+  Core.print "eval = ";
+  Core.print (Core.show result);
+  Core.print " (";
+  Core.print (describe_number result);
+  Core.print ")\n"

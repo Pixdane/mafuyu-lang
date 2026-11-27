@@ -1,0 +1,13 @@
+(* plugin_comet.mf: Independent plugin extending Physics.collide with Comet. *)
+
+use Entities { Asteroid, Spaceship }
+use Physics { collide }
+
+pub type Comet = { ice : Int }
+
+extend Physics.collide =
+  | (type Comet,     _, type Asteroid,  _) -> "shatter"
+  | (type Asteroid,  _, type Comet,     _) -> "shatter"
+  | (type Comet,     _, type Spaceship, _) -> "freeze-shield"
+  | (type Spaceship, _, type Comet,     _) -> "freeze-shield"
+  | (type Comet,     _, type Comet,     _) -> "super-comet"

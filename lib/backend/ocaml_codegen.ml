@@ -9,9 +9,13 @@
 module D = Decision_ir
 module IntMap = Map.Make (Int)
 
-type env = { vars : string IntMap.t; direct : string IntMap.t }
+type env = {
+  vars : string IntMap.t;
+  direct : string IntMap.t;
+  self_cells : string IntMap.t;
+}
 
-let empty_env = { vars = IntMap.empty; direct = IntMap.empty }
+let empty_env = { vars = IntMap.empty; direct = IntMap.empty; self_cells = IntMap.empty }
 let local_name n = if n >= 0 then Printf.sprintf "vp%d" n else Printf.sprintf "vm%d" (-n)
 let rec_name n = "__rec_" ^ local_name n
 let index_suffix n = if n >= 0 then Printf.sprintf "%d" n else Printf.sprintf "m%d" (-n)
@@ -113,7 +117,12 @@ let projection_expr (projection : D.projection) =
 let is_function_term (term : Anf.term) =
   match term.Anf.node with Anf.Return (Anf.Fun _) -> true | _ -> false
 
-let bind_var env local name = { env with vars = IntMap.add local name env.vars }
+let bind_var env local name =
+  {
+    env with
+    vars = IntMap.add local name env.vars;
+    self_cells = IntMap.remove local env.self_cells;
+  }
 
 let rec gen_atom_raw env span (atom : Anf.atom) =
   match atom with
@@ -143,11 +152,15 @@ let rec gen_atom_raw env span (atom : Anf.atom) =
       let values =
         List.map
           (fun local ->
-            match IntMap.find_opt local env.vars with
-            | Some name -> name
-            | None ->
-                Printf.sprintf "Native_host.fail %s %S" (span_expr span)
-                  (Printf.sprintf "method capture %d is not bound" local)
+            match IntMap.find_opt local env.self_cells with
+            | Some cell -> Printf.sprintf "Value.VSelf %s" cell
+            | None -> (
+                match IntMap.find_opt local env.vars with
+                | Some name -> name
+                | None ->
+                    Printf.sprintf "Native_host.fail %s %S" (span_expr span)
+                      (Printf.sprintf "method capture %d is not bound" local)
+              )
           )
           captures
       in
@@ -411,8 +424,14 @@ and gen_rhs env span (rhs : Anf.rhs) =
         (gen_atom env span argument_atom)
 
 and gen_make_rec_dict env span self captures supers methods =
-  let self_name = local_name self in
-  let inner = bind_var env self self_name in
+  let cell_name = "__self_" ^ index_suffix self in
+  let inner =
+    {
+      env with
+      vars = IntMap.add self (Printf.sprintf "(!%s)" cell_name) env.vars;
+      self_cells = IntMap.add self cell_name env.self_cells;
+    }
+  in
   let inner =
     List.fold_left
       (fun acc (slot, _) -> bind_var acc slot (capture_name slot))
@@ -434,12 +453,11 @@ and gen_make_rec_dict env span self captures supers methods =
     Printf.sprintf "[|%s|]" (String.concat "; " (List.map (gen_atom inner span) methods))
   in
   Printf.sprintf
-    "(let self_cell = ref Value.VUnit in let %s = Value.VSelf self_cell in %slet dict = \
-     Value.make_dict (Array.map (fun fn () -> Native_host.call1 world fn Value.VUnit) \
-     %s) %s in self_cell := dict; dict)"
-    self_name
+    "(let %s = ref Value.VUnit in %slet dict = Value.make_dict (Array.map (fun fn () -> \
+     Native_host.call1 world fn Value.VUnit) %s) %s in %s := dict; dict)"
+    cell_name
     (String.concat "" cap_bindings)
-    supers_text methods_text
+    supers_text methods_text cell_name
 
 (* -------------------------------------------------------------------------- *)
 (* Module emission                                                            *)
