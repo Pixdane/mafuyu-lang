@@ -1,0 +1,197 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Mafuyu",
+  "scopeName": "source.mafuyu",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#poly-variants" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#builtins" },
+    { "include": "#types-and-constructors" },
+    { "include": "#operators" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.mafuyu",
+          "match": "//.*$"
+        },
+        {
+          "include": "#block-comment"
+        }
+      ]
+    },
+    "block-comment": {
+      "name": "comment.block.mafuyu",
+      "begin": "\\(\\*",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.comment.begin.mafuyu" }
+      },
+      "end": "\\*\\)",
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.comment.end.mafuyu" }
+      },
+      "patterns": [
+        { "include": "#block-comment" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.mafuyu",
+      "begin": "\"",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.string.begin.mafuyu" }
+      },
+      "end": "\"",
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.string.end.mafuyu" }
+      },
+      "patterns": [
+        {
+          "name": "constant.character.escape.mafuyu",
+          "match": "\\\\([\\\\\"'ntrb ]|x[0-9a-fA-F]{1,2}|o[0-7]{1,3}|[0-9]{1,3}|u\\{[0-9a-fA-F]{1,6}\\}|\\n[ \\t]*)"
+        }
+      ]
+    },
+    "poly-variants": {
+      "patterns": [
+        {
+          "name": "entity.name.tag.variant.peel.mafuyu",
+          "match": "(-`)(?:[A-Z][a-zA-Z0-9_']*)",
+          "captures": {
+            "1": { "name": "keyword.operator.variant.peel.mafuyu" }
+          }
+        },
+        {
+          "name": "entity.name.tag.variant.inject.mafuyu",
+          "match": "(\\+`)(?:[A-Z][a-zA-Z0-9_']*)",
+          "captures": {
+            "1": { "name": "keyword.operator.variant.inject.mafuyu" }
+          }
+        },
+        {
+          "name": "entity.name.tag.variant.mafuyu",
+          "match": "`[A-Z][a-zA-Z0-9_']*"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.mafuyu",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*\\b"
+        },
+        {
+          "name": "constant.numeric.integer.mafuyu",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.mafuyu",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "keyword.control.mafuyu",
+          "match": "\\b(if|then|else|match|with|in)\\b"
+        },
+        {
+          "name": "keyword.other.view.mafuyu",
+          "match": "\\bview\\?|\\bview\\b"
+        },
+        {
+          "name": "storage.modifier.mafuyu",
+          "match": "\\b(pub|opaque|builtin|rec|nominal)\\b"
+        },
+        {
+          "name": "keyword.declaration.mafuyu",
+          "match": "\\b(use|kind|type|alias|newtype|trait|impl|open|extend|override|pattern|val|let|and|deriving|forall|fun)\\b"
+        },
+        {
+          "name": "keyword.operator.unicode.mafuyu",
+          "match": "[∀∈λ]"
+        },
+        {
+          "name": "variable.language.wildcard.mafuyu",
+          "match": "\\b_\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.type.kind.mafuyu",
+          "match": "\\b(Type|Constraint|Row|Traits)\\b"
+        },
+        {
+          "name": "support.type.primitive.mafuyu",
+          "match": "\\b(Unit|Bool|Int|Float|String|TypeId|Ref|Array|Rec|Variant|Any|Set|Map|Option|List|Ordering)\\b"
+        },
+        {
+          "name": "support.class.trait.mafuyu",
+          "match": "\\b(TypeRep|Coercible|Persist|Impls|RowFields|Eq|Ord|Show|Functor)\\b"
+        }
+      ]
+    },
+    "types-and-constructors": {
+      "patterns": [
+        {
+          "name": "entity.name.namespace.mafuyu",
+          "match": "\\b([A-Z][a-zA-Z0-9_']*)\\s*(?=\\.)",
+          "captures": {
+            "1": { "name": "entity.name.namespace.mafuyu" }
+          }
+        },
+        {
+          "name": "entity.name.type.mafuyu",
+          "match": "\\b[A-Z][a-zA-Z0-9_']*\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.arrow.mafuyu",
+          "match": "->|=>|→|⇒"
+        },
+        {
+          "name": "keyword.operator.comparison.mafuyu",
+          "match": "==|!=|<=|>=|<|>"
+        },
+        {
+          "name": "keyword.operator.row.mafuyu",
+          "match": "#\\{|\\\\|∖"
+        },
+        {
+          "name": "keyword.operator.arithmetic.mafuyu",
+          "match": "[+\\-*/=]"
+        },
+        {
+          "name": "keyword.operator.pipe.mafuyu",
+          "match": "\\|"
+        },
+        {
+          "name": "keyword.operator.range.mafuyu",
+          "match": "\\.\\."
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.separator.mafuyu",
+          "match": "[,;:.]"
+        },
+        {
+          "name": "punctuation.bracket.mafuyu",
+          "match": "[()\\[\\]{}]"
+        }
+      ]
+    }
+  }
+}

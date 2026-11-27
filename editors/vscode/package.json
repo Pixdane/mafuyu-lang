@@ -1,0 +1,35 @@
+{
+  "name": "mafuyu-syntax",
+  "displayName": "Mafuyu Language",
+  "description": "Syntax highlighting and language configuration for the Mafuyu programming language (.mf).",
+  "version": "0.1.0",
+  "publisher": "mafuyu-lang",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "mafuyu",
+        "aliases": [
+          "Mafuyu",
+          "mafuyu"
+        ],
+        "extensions": [
+          ".mf"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "mafuyu",
+        "scopeName": "source.mafuyu",
+        "path": "./syntaxes/mafuyu.tmLanguage.json"
+      }
+    ]
+  }
+}
