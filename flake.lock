@@ -1,0 +1,45 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_2"
+      },
+      "locked": {
+        "lastModified": 1795730180,
+        "narHash": "sha256-SPonVU6vtVDdh89fX+hmj6QZLP3TfsOhBJLwaRb0K3Q=",
+        "owner": "nix-ocaml",
+        "repo": "nix-overlays",
+        "rev": "5aec99bf360d27b5e21a6d5b9e2eda258ba39d9b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-ocaml",
+        "repo": "nix-overlays",
+        "type": "github"
+      }
+    },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1795713569,
+        "narHash": "sha256-I0H06mgyqmKSDgT38iT09G4O5tmnCRiYhhQNNNgONg0=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "171cb8d3b7fb1dfee5d7d4e11db06bd42201653f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "171cb8d3b7fb1dfee5d7d4e11db06bd42201653f",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
