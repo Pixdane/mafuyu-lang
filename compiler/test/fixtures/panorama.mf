@@ -1,0 +1,70 @@
+#![ocaml_dep("unix")]
+import Sys.Console
+import Core.Effect
+import Core.Unsafe
+
+BaseCfg : Type
+BaseCfg = {
+  host : String = "127.0.0.1"
+  port : Nat = 8080
+  0 validPort : (port ≥ 1 && port ≤ 65535) ≡ True = decide
+}
+
+AppCfg : Type
+AppCfg = {
+  ..BaseCfg
+  workers : Nat = 4
+}
+
+Phase : Type
+Phase = Disconnected | Connecting | Authed
+
+Conn : Phase -> Type
+Conn p =
+  | Disconnected : Conn Disconnected
+  | Connecting { retry : Nat = 0 } : Conn Connecting
+  | Authed { user : String, token : String } : Conn Authed
+
+Vec : Nat -> Type -> Type
+Vec n a =
+  | VNil : Vec Zero a
+  | VCons : a -> Vec m a -> Vec (Succ m) a
+
+append : Vec m a -> Vec n a -> Vec (m + n) a
+append VNil ys = ys
+append (VCons x rest) ys = VCons x (append rest ys)
+
+Audit : Effect
+Audit = { record : String -> Unit }
+
+withStdoutAudit : (->[Audit, Console, ..e] a) ->[Console, ..e] a
+withStdoutAudit = handle
+  | Audit.record msg k ->
+    Console.println [s|[AUDIT] $(msg)|]
+    k ()
+
+withIsolatedAudit : (->[Audit, ..e] a) ->[Console, ..e] a
+withIsolatedAudit body =
+  withStdoutAudit \:
+    Effect.mask @Console body
+
+hostPid : Unit ->[Unsafe] Int
+extern hostPid = [ocaml| Unix.getpid |]
+
+#[state]
+bootCount : Nat = 0
+
+run : AppCfg ->[Console, FFI, LiveState] String
+run cfg =
+  bootCount += 1
+  withStdoutAudit \:
+    Scope.run \sc ->
+      Scope.onExit sc \: Console.println "closing"
+      let acc = Cell.new 0
+      acc += cfg.workers
+      if *acc > 1 then Audit.record cfg.host
+      let user = match Conn.Authed { user = "admin", token = "ok" } {
+        | Authed { user, .. } -> user
+      }
+      let pid = Unsafe.io \: hostPid ()
+      [s|PID=$(pid) | user=$(user)|]

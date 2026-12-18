@@ -1,0 +1,8 @@
+#![no_implicit_prelude]
+import Core.Prim.{ Unsafe, FFI, unsafePure, unsafeIo }
+
+pure : (->[Unsafe, ..e] a) ->[e] a
+pure thunk = unsafePure thunk
+
+io : (->[Unsafe, ..e] a) ->[FFI, ..e] a
+io thunk = unsafeIo thunk

@@ -1,0 +1,5 @@
+#![no_implicit_prelude]
+#[export] import Core.Prim.{ Local, localRun }
+
+run : (forall s. ->[Local s, ..e] a) ->[e] a
+run body = localRun body

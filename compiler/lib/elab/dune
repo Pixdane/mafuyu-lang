@@ -1,0 +1,17 @@
+(library
+ (name mafuyu_elab_tcb)
+ (wrapped false)
+ (modules positivity totality decide)
+ (libraries mafuyu_common mafuyu_core zarith))
+
+(library
+ (name mafuyu_infer)
+ (wrapped false)
+ (modules unify eff_infer trait_db)
+ (libraries mafuyu_common mafuyu_core mafuyu_elab_tcb zarith))
+
+(library
+ (name mafuyu_elab)
+ (wrapped false)
+ (modules elaborate elab_context elab_terms elab_control elab_nominal elab_instances pattern_elab)
+ (libraries mafuyu_common mafuyu_resolve mafuyu_core mafuyu_elab_tcb mafuyu_core_lint mafuyu_infer zarith))

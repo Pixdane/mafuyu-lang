@@ -1,0 +1,5 @@
+(library
+ (name mafuyu_ocaml_backend)
+ (wrapped false)
+ (modules ocaml_emit build_driver)
+ (libraries mafuyu_common mafuyu_core mafuyu_lower mafuyu_runtime zarith unix))

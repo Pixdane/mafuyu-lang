@@ -1,0 +1,8 @@
+(executable
+ (name main)
+ (public_name mafuyu)
+ (package mafuyu-lang)
+ (libraries mafuyu_common mafuyu_syntax mafuyu_resolve mafuyu_core
+   mafuyu_core_lint mafuyu_elab_tcb mafuyu_infer mafuyu_elab mafuyu_lower
+   mafuyu_runtime mafuyu_vm mafuyu_ocaml_backend mafuyu_kernel mafuyu_rpc
+   zarith unix linenoise))

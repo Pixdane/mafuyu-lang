@@ -1,0 +1,11 @@
+(library
+ (name mafuyu_core)
+ (wrapped false)
+ (modules intrinsic_id lang_item core_ir core_env core_term nbe)
+ (libraries mafuyu_common zarith))
+
+(library
+ (name mafuyu_core_lint)
+ (wrapped false)
+ (modules core_lint)
+ (libraries mafuyu_common mafuyu_core mafuyu_elab_tcb zarith))

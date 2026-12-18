@@ -1,0 +1,5 @@
+(library
+ (name mafuyu_runtime)
+ (public_name mafuyu-lang.runtime)
+ (wrapped true)
+ (libraries zarith unix))

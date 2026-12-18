@@ -1,0 +1,110 @@
+#![no_implicit_prelude]
+
+// Minimal bootstrap Core.Prelude
+#[export] import Core.Prim.{
+  Unit, Void, Bool, False, True, Nat, Zero, Succ, Int, Float, Char, String, ImmBytes,
+  Array, MutArray, Region, Scope, Cell, Ref, Boundary, RawCont, Continuation, StateSlot,
+  SendFn, Equal, Refl, (===), decide, todo,
+  Div, Local, Thread, LiveState, Unsafe, FFI,
+  Send, HasField, TypeRep, ComptimeVal, comptime,
+  primStateGet, primStateSet, immArrayLength, immArrayAppend
+}
+#[export] import Core.Types.{
+  Option, None, Some, Result, Err, Ok, List, Nil, Cons, Ordering, LT, EQ, GT,
+  FromNat, Add, Sub, Mul, Num, Neg, Deref, Assign, FromArrayLit, Hash, DivMod,
+  Semigroup, Eq, Ord, Show, Display, Fallback, Functor, Applicative, Alternative, Monad,
+  Rebuildable
+}
+#[export] import Control.Local
+#[export] import Control.Scope
+#[export] import Control.Cell
+#[export] import Control.Fail
+#[export] import Control.Reader
+
+(!) : Bool -> Bool
+(!) True  = False
+(!) False = True
+
+(+) : Add a => a -> a -> a
+(+) x y = Add.add x y
+
+(-) : Sub a => a -> a -> a
+(-) x y = Sub.sub x y
+
+(*) : Mul a => a -> a -> a
+(*) x y = Mul.mul x y
+
+(:=) : Assign r a e => r -> a ->[..e] Unit
+(:=) r v = Assign.assign r v
+
+(+=) : { Deref r a e, Assign r a e, Add a } => r -> a ->[..e] Unit
+(+=) r delta = r := *r + delta
+
+(-=) : { Deref r a e, Assign r a e, Sub a } => r -> a ->[..e] Unit
+(-=) r delta = r := *r - delta
+
+(*=) : { Deref r a e, Assign r a e, Mul a } => r -> a ->[..e] Unit
+(*=) r factor = r := *r * factor
+
+(/) : DivMod a e => a -> a ->[..e] a
+(/) x y = DivMod.div x y
+
+(%) : DivMod a e => a -> a ->[..e] a
+(%) x y = DivMod.rem x y
+
+(++) : Semigroup a => a -> a -> a
+(++) x y = Semigroup.append x y
+
+(==) : Eq a => a -> a -> Bool
+(==) x y = Eq.eq x y
+
+(!=) : Eq a => a -> a -> Bool
+(!=) x y = Eq.neq x y
+
+(<) : Ord a => a -> a -> Bool
+(<) x y = Ord.lt x y
+
+(<=) : Ord a => a -> a -> Bool
+(<=) x y = Ord.le x y
+
+(>) : Ord a => a -> a -> Bool
+(>) x y = Ord.gt x y
+
+(>=) : Ord a => a -> a -> Bool
+(>=) x y = Ord.ge x y
+
+(<$>) : Functor f => (a ->[e] b) -> f a ->[e] f b
+(<$>) f x = Functor.map f x
+
+(??) : Fallback f => f a -> (->[e] a) ->[e] a
+(??) x thunk = Fallback.unwrapOrElse x thunk
+
+(<|>) : Alternative f => f a -> (->[e] f a) ->[e] f a
+(<|>) x thunk = Alternative.alt x thunk
+
+(.) : (b ->[e] c) -> (a ->[e] b) -> a ->[e] c
+(.) g f = \x -> g (f x)
+
+($) : (a ->[e] b) -> a ->[e] b
+($) f x = f x
+
+(|>) : a -> (a ->[e] b) ->[e] b
+(|>) x f = f x
+
+StateSlot.get : StateSlot a -> Unit ->[LiveState] a
+StateSlot.get slot () = primStateGet slot
+
+StateSlot.set : StateSlot a -> a ->[LiveState] Unit
+StateSlot.set slot v = primStateSet slot v
+
+StateSlot.modify : StateSlot a -> (a ->[e] a) ->[LiveState, ..e] Unit
+StateSlot.modify slot f = slot := f *slot
+
+(let*) : Monad m => m a -> (a ->[e] m b) ->[e] m b
+(let*) x k = Monad.bind x k
+
+(let+) : Functor f => f a -> (a ->[e] b) ->[e] f b
+(let+) x k = Functor.map k x
+
+(and+) : Applicative f => f a -> f b ->[e] f (a, b)
+(and+) x y = Applicative.both x y

@@ -1,0 +1,7 @@
+(library
+ (name mafuyu_vm)
+ (wrapped false)
+ (modules sym_cell bytecode ffi_bridge vm_eval)
+ (libraries mafuyu_common mafuyu_core mafuyu_lower mafuyu_runtime zarith unix dynlink))
+
+; Live register-bytecode backend (Layer 3).

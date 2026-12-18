@@ -1,0 +1,10 @@
+(library
+ (name mafuyu_syntax)
+ (wrapped false)
+ (libraries mafuyu_common zarith sedlex menhirLib)
+ (preprocess
+  (pps sedlex.ppx)))
+
+(menhir
+ (modules parser)
+ (flags --table --strict))

@@ -1,0 +1,5 @@
+(library
+ (name mafuyu_lower)
+ (wrapped false)
+ (modules anf_ir erase lower_anf)
+ (libraries mafuyu_common mafuyu_core zarith))

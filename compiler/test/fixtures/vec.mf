@@ -1,0 +1,27 @@
+Vec : Nat -> Type -> Type
+Vec n a =
+  | VNil : Vec Zero a
+  | VCons : a -> Vec m a -> Vec (Succ m) a
+
+append : Vec m a -> Vec n a -> Vec (m + n) a
+append VNil ys = ys
+append (VCons x rest) ys = VCons x (append rest ys)
+
+offset : (n : Nat) -> (65 + n) === Succ (64 + n)
+offset n = Refl
+
+guardFn : Bool -> String
+guardFn p if p = "hit"
+guardFn _ = "miss"
+
+guard_reduces : (guardFn False) === "miss"
+guard_reduces = Refl
+
+Packet : Type
+Packet = { n : Nat, xs : Vec n Int }
+
+payload : (p : Packet) -> Vec p.n Int
+payload p = p.xs
+
+absurd : Void -> Nat
+absurd v = match v { | }

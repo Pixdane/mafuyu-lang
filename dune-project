@@ -13,6 +13,8 @@
   containers
   (sedlex (>= 3.8.1))
   menhir
+  menhirLib
+  zarith
   ppx_deriving
   pprint
   grace

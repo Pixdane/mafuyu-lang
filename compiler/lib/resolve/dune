@@ -1,0 +1,4 @@
+(library
+ (name mafuyu_resolve)
+ (wrapped false)
+ (libraries mafuyu_common mafuyu_syntax))

@@ -1,0 +1,8 @@
+#![no_implicit_prelude]
+import Core.Prim.{ Unit }
+
+#[lang("eff.mask")]
+extern mask : forall (e1 : Effect). (->[r] a) ->[e1, ..r] a = [ocaml| fun x -> x |]
+
+#[lang("eff.mask_behind")]
+extern maskBehind : forall (masked : Effect). (->[top, ..r] a) ->[top, masked, ..r] a = [ocaml| fun x -> x |]

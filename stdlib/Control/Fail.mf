@@ -1,0 +1,23 @@
+#![no_implicit_prelude]
+import Core.Prim.{ Void }
+import Core.Types.{ Result, Err, Ok }
+
+#[lang("fail_effect")]
+Fail : Type -> Effect
+Fail err = {
+  rawThrow : err -> Void
+}
+
+throw : forall (u : Level) (a : Type u). err ->[Fail err] a
+throw e = match Fail.rawThrow e { | }
+
+toResult : (->[Fail err, ..e] a) ->[e] Result err a
+toResult = handle
+  | Fail.rawThrow err _ -> Err err
+  | return x            -> Ok x
+
+catch : (->[Fail err, ..e] a) -> (err ->[e] a) ->[e] a
+catch thunk onErr =
+  match toResult thunk
+    | Ok x  -> x
+    | Err e -> onErr e

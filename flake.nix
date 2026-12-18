@@ -42,7 +42,9 @@
               ocamlformat
               utop
               menhir
+              menhirLib
               sedlex
+              zarith
               alcotest
               containers
               ppx_deriving

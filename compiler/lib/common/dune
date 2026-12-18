@@ -1,0 +1,4 @@
+(library
+ (name mafuyu_common)
+ (wrapped false)
+ (libraries zarith))

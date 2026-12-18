@@ -1,0 +1,11 @@
+#![no_implicit_prelude]
+import Core.Prim.{ Unit }
+
+Reader : Type -> Effect
+Reader r = {
+  ask : Unit -> r
+}
+
+run : r -> (->[Reader r, ..e] a) ->[e] a
+run env = handle
+  | Reader.ask () k -> k env

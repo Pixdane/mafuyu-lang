@@ -1,0 +1,14 @@
+#![no_implicit_prelude]
+#[export] import Core.Prim.{ Local, Cell, Ref, Boundary, cellNew, refNew, boundaryRun, boundaryBreak }
+
+Cell.new : a ->[Local s] Cell s a
+Cell.new init = cellNew init
+
+Ref.new : a ~>[Local s] Ref s a
+Ref.new init = refNew init
+
+Boundary.run : (forall s. Boundary s a ->[Local s, ..e] a) ->[e] a
+Boundary.run body = boundaryRun body
+
+Boundary.break : Boundary s a -> a ->[Local s] b
+Boundary.break b v = boundaryBreak b v

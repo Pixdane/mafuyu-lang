@@ -1,0 +1,44 @@
+RoseTree : Type -> Type
+RoseTree a = | Rose a (List (RoseTree a))
+
+eqRose : Eq a => RoseTree a -> RoseTree a -> Bool
+eqRose (Rose x xs) (Rose y ys) = Eq.eq x y && eqForest xs ys
+
+eqForest : Eq a => List (RoseTree a) -> List (RoseTree a) -> Bool
+eqForest Nil Nil = True
+eqForest (Cons x xs) (Cons y ys) = eqRose x y && eqForest xs ys
+eqForest _ _ = False
+
+impl Eq a => Eq (RoseTree a) = {
+  eq x y = eqRose x y
+}
+
+cmpRose : Ord a => RoseTree a -> RoseTree a -> Ordering
+cmpRose (Rose x xs) (Rose y ys) = match Ord.compare x y {
+  | EQ -> cmpForest xs ys
+  | order -> order
+}
+
+cmpForest : Ord a => List (RoseTree a) -> List (RoseTree a) -> Ordering
+cmpForest Nil Nil = EQ
+cmpForest Nil (Cons _ _) = LT
+cmpForest (Cons _ _) Nil = GT
+cmpForest (Cons x xs) (Cons y ys) = match cmpRose x y {
+  | EQ -> cmpForest xs ys
+  | order -> order
+}
+
+impl Ord a => Ord (RoseTree a) = {
+  compare x y = cmpRose x y
+}
+
+showRose : Show a => RoseTree a -> String
+showRose (Rose x xs) = "(" ++ Show.show x ++ showForest xs ++ ")"
+
+showForest : Show a => List (RoseTree a) -> String
+showForest Nil = ""
+showForest (Cons x xs) = " " ++ showRose x ++ showForest xs
+
+impl Show a => Show (RoseTree a) = {
+  show x = showRose x
+}

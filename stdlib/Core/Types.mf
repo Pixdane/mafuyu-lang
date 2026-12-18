@@ -1,0 +1,230 @@
+#![no_implicit_prelude]
+
+// Minimal bootstrap Core.Types (lang hooks + essential scalar traits)
+import Core.Prim.{
+  Unit, Bool, False, True, Nat, Zero, Int, Float, String, Array, Cell, Ref, StateSlot, Local, LiveState,
+  natAdd, natSubSat, natMul, natEq, natLt, natLe, natShow, natToIntCps,
+  intAddWrap, intSubWrap, intMulWrap, intNegWrap, intEq, intLt, intLe, intShow, intToFloat,
+  floatAdd, floatSub, floatMul, floatDiv, floatRem, floatNeg, floatEq, floatLt, floatShow,
+  strConcat, strEq, strLt,
+  cellGet, cellSet, refGet, refSet, primStateGet, primStateSet
+}
+
+Option : Type -> Type
+Option a = None | Some a
+
+Result : Type -> Type -> Type
+Result e a = Err e | Ok a
+
+#[lang("list_type")]
+List : Type -> Type
+List a = Nil | Cons a (List a)
+
+Ordering : Type
+Ordering = LT | EQ | GT
+
+FromNat : Type -> Trait
+FromNat a = {
+  #[lang("from_nat")] fromNat : Nat -> a
+}
+
+Add : Type -> Trait
+Add a = { add : a -> a -> a }
+
+Sub : Type -> Trait
+Sub a = { sub : a -> a -> a }
+
+Mul : Type -> Trait
+Mul a = { mul : a -> a -> a }
+
+Num : Type -> Trait
+Num a = {
+  ..FromNat a
+  ..Add a
+  ..Sub a
+  ..Mul a
+}
+
+Neg : Type -> Trait
+Neg a = {
+  #[lang("num_neg")] neg : a -> a
+}
+
+#[fundep("r -> a e")]
+Deref : Type -> Type -> Effects -> Trait
+Deref r a e = {
+  #[lang("deref")] deref : r ->[..e] a
+}
+
+#[fundep("r -> a e")]
+Assign : Type -> Type -> Effects -> Trait
+Assign r a e = {
+  assign : r -> a ->[..e] Unit
+}
+
+impl Deref (Cell s a) a [Local s]   = { deref c    = cellGet c }
+impl Assign (Cell s a) a [Local s]  = { assign c v = cellSet c v }
+impl Deref (Ref s a) a [Local s]    = { deref r    = refGet r }
+impl Assign (Ref s a) a [Local s]   = { assign r v = refSet r v }
+impl Deref (StateSlot a) a [LiveState]  = { deref s    = primStateGet s }
+impl Assign (StateSlot a) a [LiveState] = { assign s v = primStateSet s v }
+
+#[fundep("c -> elem")]
+FromArrayLit : Type -> Type -> Trait
+FromArrayLit c elem = {
+  #[lang("from_array_lit")] fromArrayLit : Array elem -> c
+}
+
+Hash : Type -> Trait
+Hash a = { hash : a -> Int }
+
+#[fundep("a -> e")]
+DivMod : Type -> Effects -> Trait
+DivMod a e = {
+  div : a -> a ->[..e] a
+  rem : a -> a ->[..e] a
+}
+
+Semigroup : Type -> Trait
+Semigroup a = { append : a -> a -> a }
+
+Eq : Type -> Trait
+Eq a = {
+  eq  : a -> a -> Bool
+  neq : a -> a -> Bool = \x y -> if eq x y then False else True
+}
+
+Ord : Type -> Trait
+Ord a = {
+  ..Eq a
+  compare : a -> a -> Ordering
+  lt      : a -> a -> Bool = \x y -> match compare x y { | LT -> True  | _ -> False }
+  le      : a -> a -> Bool = \x y -> match compare x y { | GT -> False | _ -> True  }
+  gt      : a -> a -> Bool = \x y -> match compare x y { | GT -> True  | _ -> False }
+  ge      : a -> a -> Bool = \x y -> match compare x y { | LT -> False | _ -> True  }
+}
+
+Show : Type -> Trait
+Show a = { show : a -> String }
+
+Display : Type -> Trait
+Display a = {
+  #[lang("display_to_string")] display : a -> String
+}
+
+Fallback : (Type -> Type) -> Trait 1
+Fallback f = {
+  unwrapOrElse : f a -> (->[e] a) ->[e] a
+}
+
+Functor : (Type -> Type) -> Trait 1
+Functor f = {
+  map : (a ->[e] b) -> f a ->[e] f b
+}
+
+Applicative : (Type -> Type) -> Trait 1
+Applicative f = {
+  ..Functor f
+  pure : a -> f a
+  both : f a -> f b ->[e] f (a, b)
+}
+
+Alternative : (Type -> Type) -> Trait 1
+Alternative f = {
+  ..Applicative f
+  empty : f a
+  alt   : f a -> (->[e] f a) ->[e] f a
+}
+
+Monad : (Type -> Type) -> Trait 1
+Monad m = {
+  ..Applicative m
+  bind : m a -> (a ->[e] m b) ->[e] m b
+}
+
+#[lang("rebuildable_trait")]
+Rebuildable : Type -> Type -> Trait
+Rebuildable c elem = {
+  toArrayRebuild   : c -> Array elem
+  fromArrayRebuild : Array elem -> c
+}
+
+// Essential scalar impls for compiler verification
+impl FromNat Nat = { fromNat n = n }
+impl Add Nat     = { add x y = natAdd x y }
+impl Sub Nat     = { sub x y = natSubSat x y }
+impl Mul Nat     = { mul x y = natMul x y }
+impl Num Nat     = {}
+
+impl Eq Nat = { eq x y = natEq x y }
+impl Ord Nat = {
+  compare x y = if natEq x y then EQ else if natLt x y then LT else GT
+  lt x y      = natLt x y
+  le x y      = natLe x y
+  gt x y      = natLt y x
+  ge x y      = natLe y x
+}
+impl Show Nat    = { show n = natShow n }
+impl Display Nat = { display n = natShow n }
+
+impl FromNat Int = { fromNat n = natToIntCps (0 : Int) (\x -> x) n }
+impl Add Int     = { add x y = intAddWrap x y }
+impl Sub Int     = { sub x y = intSubWrap x y }
+impl Mul Int     = { mul x y = intMulWrap x y }
+impl Num Int     = {}
+impl Neg Int     = { neg x = intNegWrap x }
+impl Eq Int      = { eq x y = intEq x y }
+impl Ord Int = {
+  compare x y = if intEq x y then EQ else if intLt x y then LT else GT
+  lt x y      = intLt x y
+  le x y      = intLe x y
+  gt x y      = intLt y x
+  ge x y      = intLe y x
+}
+impl Show Int    = { show x = intShow x }
+impl Display Int = { display x = intShow x }
+
+impl Add Float     = { add x y = floatAdd x y }
+impl Sub Float     = { sub x y = floatSub x y }
+impl Mul Float     = { mul x y = floatMul x y }
+impl Neg Float     = { neg x = floatNeg x }
+impl DivMod Float [] = {
+  div x y = floatDiv x y
+  rem x y = floatRem x y
+}
+impl Eq Float      = { eq x y = floatEq x y }
+impl Show Float    = { show x = floatShow x }
+impl Display Float = { display x = floatShow x }
+
+impl Eq Bool = {
+  eq True True   = True
+  eq False False = True
+  eq _ _         = False
+}
+
+impl Semigroup String = { append x y = strConcat x y }
+impl Eq String        = { eq x y = strEq x y }
+impl Ord String = {
+  compare x y = if strEq x y then EQ else if strLt x y then LT else GT
+  lt x y      = strLt x y
+}
+impl Show String    = { show s = s }
+impl Display String = { display s = s }
+
+impl Functor Option = {
+  map _ None     = None
+  map f (Some x) = Some (f x)
+}
+impl Applicative Option = {
+  pure x = Some x
+  both (Some x) (Some y) = Some (x, y)
+  both _ _               = None
+}
+impl Monad Option = {
+  bind None _     = None
+  bind (Some x) f = f x
+}
+impl Fallback Option = {
+  unwrapOrElse (Some x) _ = x
+  unwrapOrElse None thunk = thunk ()
+}

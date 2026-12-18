@@ -1,0 +1,15 @@
+#![no_implicit_prelude]
+import Core.Prim.{ Unit, String }
+
+Console : Effect
+Console = {
+  print    : String -> Unit
+  println  : String -> Unit
+  readLine : Unit -> String
+}
+
+mute : (->[Console, ..e] a) ->[e] a
+mute = handle
+  | Console.print _ k    -> k ()
+  | Console.println _ k  -> k ()
+  | Console.readLine _ k -> k ""

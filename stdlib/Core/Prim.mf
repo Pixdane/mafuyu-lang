@@ -1,0 +1,253 @@
+#![no_implicit_prelude]
+
+// Minimal bootstrap primitives (strictly matching spec/05 §1.1)
+
+#[intrinsic("ty.unit")]
+Unit : Type
+
+#[intrinsic("ty.void")]
+Void : Type
+
+#[intrinsic("ty.bool"), lang("bool_type")]
+Bool : Type
+Bool = False | True
+
+#[intrinsic("ty.nat"), lang("nat_type")]
+Nat : Type
+Nat =
+  | #[lang("nat_zero")] Zero
+  | #[lang("nat_succ")] Succ Nat
+
+#[intrinsic("ty.int")]                    Int          : Type
+#[intrinsic("ty.float")]                  Float        : Type
+#[intrinsic("ty.char")]                   Char         : Type
+#[intrinsic("ty.string")]                 String       : Type
+#[intrinsic("ty.imm_bytes")]              ImmBytes     : Type
+#[intrinsic("ty.bytes")]                  Bytes        : Type
+#[intrinsic("ty.any_box")]                AnyBox       : Type
+#[intrinsic("ty.send_any_box")]           SendAnyBox   : Type
+#[intrinsic("ty.region")]                 Region       : Type
+#[intrinsic("ty.scope"), opaque]          Scope        : Region -> Effects -> Type
+#[intrinsic("ty.cell"), opaque]           Cell         : Region -> Type -> Type
+#[intrinsic("ty.ref"), opaque]            Ref          : Region -> Type -> Type
+#[intrinsic("ty.mut_buf"), opaque]        MutBuf       : Region -> Type
+#[intrinsic("ty.boundary"), opaque]       Boundary     : Region -> Type -> Type
+#[intrinsic("ty.array"), lang("array_type")] Array     : Type -> Type
+#[intrinsic("ty.mut_array"), opaque]      MutArray     : Region -> Type -> Type
+#[intrinsic("ty.raw_cont"), opaque]       RawCont      : Effects -> Type -> Type -> Type
+#[intrinsic("ty.continuation"), opaque]   Continuation : Region -> Effects -> Type -> Type -> Type
+#[intrinsic("ty.domain"), opaque]         Domain       : Type -> Type
+#[intrinsic("ty.channel"), opaque]        Channel      : Type -> Type
+#[intrinsic("ty.state_slot")]             StateSlot    : Type -> Type
+#[intrinsic("ty.send_fn")]                SendFn       : Effects -> Type -> Type -> Type
+#[intrinsic("ty.code")]                   Code         : Type -> Type
+#[intrinsic("ty.type_id")]                TypeId       : Type
+#[intrinsic("ty.task"), opaque]           Task         : Region -> Type -> Type
+#[intrinsic("ty.async_mutex"), opaque]    AsyncMutex   : Type
+#[intrinsic("ty.async_queue"), opaque]    AsyncQueue   : Type -> Type
+#[intrinsic("ty.async_promise"), opaque]  AsyncPromise : Type -> Type
+
+Equal : forall (u : Level) (a : Type u). a -> a -> Type u
+Equal a1 a2 = | Refl : Equal x x
+
+(===) : forall (u : Level) (a : Type u). a -> a -> Type u
+(===) x y = Equal x y
+
+#[intrinsic("proof.decide")]
+decide : forall (u : Level) (goal : Type u). goal
+
+#[intrinsic("debug.todo")]
+todo : forall (u : Level) (a : Type u). String -> a
+
+// Six zero-slot physical markers
+#[intrinsic("eff.div")]        Div       : Effect
+#[intrinsic("eff.local")]      Local     : Region -> Effect
+#[intrinsic("eff.thread")]     Thread    : Effect
+#[intrinsic("eff.live_state")] LiveState : Effect
+#[intrinsic("eff.unsafe")]     Unsafe    : Effect
+#[intrinsic("eff.ffi")]        FFI       : Effect
+
+// Unsafe dual trust gates
+#[intrinsic("unsafe.pure")]
+unsafePure : (->[Unsafe, ..e] a) ->[e] a
+
+#[intrinsic("unsafe.io")]
+unsafeIo : (->[Unsafe, ..e] a) ->[FFI, ..e] a
+
+// Positional masking
+#[intrinsic("eff.mask")]
+maskEff : forall (e1 : Effect). (->[r] a) ->[e1, ..r] a
+
+#[intrinsic("eff.mask_behind")]
+maskBehindEff : forall (e_masked : Effect) (e_top : Effect). (->[e_top, ..r] a) ->[e_top, e_masked, ..r] a
+
+// Local / Scope / Cont / Cell / Ref / Boundary
+#[intrinsic("local.run")]
+localRun : (forall s. ->[Local s, ..e] a) ->[e] a
+
+#[intrinsic("scope.run")]
+scopeRun : (forall s. Scope s e ->[Local s, ..e] a) ->[e] a
+
+#[intrinsic("scope.on_exit")]
+scopeOnExit : Scope s e -> (->[Local s, ..e] Unit) ->[Local s] Unit
+
+#[intrinsic("scope.on_abort")]
+scopeOnAbort : Scope s e -> (->[Local s, ..e] Unit) ->[Local s] Unit
+
+#[intrinsic("scope.uncancelable")]
+scopeUncancelable : (->[e] a) ->[e] a
+
+#[intrinsic("scope.adopt")]
+scopeAdopt : Scope s e -> RawCont ek a b ->[Local s] Continuation s (a ->[..ek] b)
+
+#[intrinsic("cont.try_resume_cps")]
+contTryResumeCps : r -> (b -> r) -> Continuation s (a ->[..ek] b) -> a ->[Local s, ..ek] r
+
+#[intrinsic("cell.new")]
+cellNew : a ->[Local s] Cell s a
+
+#[intrinsic("cell.get")]
+cellGet : Cell s a ->[Local s] a
+
+#[intrinsic("cell.set")]
+cellSet : Cell s a -> a ->[Local s] Unit
+
+#[intrinsic("ref.new")]
+refNew : a ~>[Local s] Ref s a
+
+#[intrinsic("ref.get")]
+refGet : Ref s a ->[Local s] a
+
+#[intrinsic("ref.set")]
+refSet : Ref s a -> a ->[Local s] Unit
+
+#[intrinsic("imm_bytes.build")]
+immBytesBuild  : Nat -> (forall s. MutBuf s ->[Local s, ..e] Unit) ->[e] ImmBytes
+#[intrinsic("imm_bytes.length")]
+immBytesLength : ImmBytes -> Nat
+#[intrinsic("imm_bytes.get_cps")]
+immBytesGetCps : r -> (Nat -> r) -> ImmBytes -> Nat -> r
+#[intrinsic("mut_buf.length")]
+mutBufLength   : MutBuf s ->[Local s] Nat
+#[intrinsic("mut_buf.get_cps")]
+mutBufGetCps   : r -> (Nat -> r) -> MutBuf s -> Nat ->[Local s] r
+#[intrinsic("mut_buf.set")]
+mutBufSet      : MutBuf s -> Nat -> Nat ->[Local s] Bool
+
+#[intrinsic("imm_array.length")]
+immArrayLength      : Array a -> Nat
+#[intrinsic("imm_array.get_cps")]
+immArrayGetCps      : r -> (a -> r) -> Array a -> Nat -> r
+#[intrinsic("imm_array.append")]
+immArrayAppend      : Array a -> Array a -> Array a
+#[intrinsic("imm_array.unsafe_at")]
+immArrayUnsafeAt    : (xs : Array a) -> (i : Nat) -> (0 proof : (natLt i (immArrayLength xs)) === True) -> a
+
+#[intrinsic("mut_array.empty")]
+mutArrayEmpty       : Unit ->[Local s] MutArray s a
+#[intrinsic("mut_array.make")]
+mutArrayMake        : Nat -> a ->[Local s] MutArray s a
+#[intrinsic("mut_array.thaw")]
+mutArrayThaw        : Array a ->[Local s] MutArray s a
+#[intrinsic("mut_array.length")]
+mutArrayLength      : MutArray s a ->[Local s] Nat
+#[intrinsic("mut_array.get_cps")]
+mutArrayGetCps      : r -> (a -> r) -> MutArray s a -> Nat ->[Local s] r
+#[intrinsic("mut_array.set")]
+mutArraySet         : MutArray s a -> Nat -> a ->[Local s] Bool
+#[intrinsic("mut_array.blit")]
+mutArrayBlit        : MutArray s a -> Nat -> MutArray s a -> Nat -> Nat ->[Local s] Bool
+#[intrinsic("mut_array.freeze_slice")]
+mutArrayFreezeSlice : MutArray s a -> Nat -> Nat ->[Local s] Array a
+
+#[intrinsic("boundary.run")]
+boundaryRun   : (forall s. Boundary s a ->[Local s, ..e] a) ->[e] a
+#[intrinsic("boundary.break")]
+boundaryBreak : Boundary s a -> a ->[Local s] b
+
+// Thread / LiveState / SendFn
+#[intrinsic("send_fn.mk")]          sendFnMk       : (a ->[..e] b) -> SendFn (a ->[..e] b)
+#[intrinsic("thread.spawn")]        domainSpawn    : Send b => SendFn (->[..e] b) ->[Thread] Domain b
+#[intrinsic("thread.join")]         domainJoin     : Domain b ->[Thread] b
+#[intrinsic("thread.chan_bounded")] channelBounded : Send a => Nat ->[Thread] Channel a
+#[intrinsic("thread.chan_send")]    channelSend    : Send a => Channel a -> a ->[Thread] Unit
+#[intrinsic("thread.chan_recv")]    channelRecv    : Send a => Channel a -> Unit ->[Thread] a
+
+#[intrinsic("lstate.get")] primStateGet : StateSlot a ->[LiveState] a
+#[intrinsic("lstate.set")] primStateSet : StateSlot a -> a ->[LiveState] Unit
+
+// Scalar intrinsics
+#[intrinsic("nat.add")]        natAdd         : Nat -> Nat -> Nat
+#[intrinsic("nat.sub_sat")]    natSubSat      : Nat -> Nat -> Nat
+#[intrinsic("nat.mul")]        natMul         : Nat -> Nat -> Nat
+#[intrinsic("nat.div_cps")]    natDivCps      : r -> (Nat -> r) -> Nat -> Nat -> r
+#[intrinsic("nat.mod_cps")]    natModCps      : r -> (Nat -> r) -> Nat -> Nat -> r
+#[intrinsic("nat.eq")]         natEq          : Nat -> Nat -> Bool
+#[intrinsic("nat.lt")]         natLt          : Nat -> Nat -> Bool
+#[intrinsic("nat.le")]         natLe          : Nat -> Nat -> Bool
+
+#[intrinsic("int.add_wrap")]   intAddWrap     : Int -> Int -> Int
+#[intrinsic("int.sub_wrap")]   intSubWrap     : Int -> Int -> Int
+#[intrinsic("int.mul_wrap")]   intMulWrap     : Int -> Int -> Int
+#[intrinsic("int.neg_wrap")]   intNegWrap     : Int -> Int
+#[intrinsic("int.div_cps")]    intDivCps      : r -> r -> (Int -> r) -> Int -> Int -> r
+#[intrinsic("int.mod_cps")]    intModCps      : r -> r -> (Int -> r) -> Int -> Int -> r
+#[intrinsic("int.eq")]         intEq          : Int -> Int -> Bool
+#[intrinsic("int.lt")]         intLt          : Int -> Int -> Bool
+#[intrinsic("int.le")]         intLe          : Int -> Int -> Bool
+#[intrinsic("int.bit_and")]    intBitAnd      : Int -> Int -> Int
+#[intrinsic("int.bit_or")]     intBitOr       : Int -> Int -> Int
+#[intrinsic("int.bit_xor")]    intBitXor      : Int -> Int -> Int
+#[intrinsic("int.bit_not")]    intBitNot      : Int -> Int
+#[intrinsic("int.shl")]        intShl         : Int -> Nat -> Int
+#[intrinsic("int.lsr")]        intLsr         : Int -> Nat -> Int
+#[intrinsic("int.asr")]        intAsr         : Int -> Nat -> Int
+#[intrinsic("int.to_nat_cps")] intToNatCps    : r -> (Nat -> r) -> Int -> r
+#[intrinsic("nat.to_int_cps")] natToIntCps    : r -> (Int -> r) -> Nat -> r
+#[intrinsic("int.to_flt")]     intToFloat     : Int -> Float
+#[intrinsic("flt.to_int_cps")] floatToIntCps  : r -> (Int -> r) -> Float -> r
+#[intrinsic("int.show")]       intShow        : Int -> String
+#[intrinsic("nat.show")]       natShow        : Nat -> String
+#[intrinsic("flt.show")]       floatShow      : Float -> String
+
+#[intrinsic("flt.add")]        floatAdd       : Float -> Float -> Float
+#[intrinsic("flt.sub")]        floatSub       : Float -> Float -> Float
+#[intrinsic("flt.mul")]        floatMul       : Float -> Float -> Float
+#[intrinsic("flt.div")]        floatDiv       : Float -> Float -> Float
+#[intrinsic("flt.rem")]        floatRem       : Float -> Float -> Float
+#[intrinsic("flt.pow")]        floatPow       : Float -> Float -> Float
+#[intrinsic("flt.neg")]        floatNeg       : Float -> Float
+#[intrinsic("flt.eq")]         floatEq        : Float -> Float -> Bool
+#[intrinsic("flt.lt")]         floatLt        : Float -> Float -> Bool
+
+#[intrinsic("chr.eq")]         charEq         : Char -> Char -> Bool
+#[intrinsic("chr.lt")]         charLt         : Char -> Char -> Bool
+#[intrinsic("chr.to_nat")]     charToNat      : Char -> Nat
+#[intrinsic("chr.from_cps")]   charFromNatCps : r -> (Char -> r) -> Nat -> r
+
+#[intrinsic("str.concat"), lang("string_concat")] strConcat : String -> String -> String
+#[intrinsic("str.byte_len")]        strByteLength      : String -> Nat
+#[intrinsic("str.decode_utf8_cps")] strDecodeUtf8Cps   : r -> (Char -> Nat -> r) -> String -> Nat -> r
+#[intrinsic("str.slice_bytes_cps")] strSliceBytesCps   : r -> (String -> r) -> String -> Nat -> Nat -> r
+#[intrinsic("str.to_imm_bytes")]    strToImmBytes      : String -> ImmBytes
+#[intrinsic("imm_bytes.to_utf8")]   immBytesToUtf8Cps  : r -> (String -> r) -> ImmBytes -> r
+#[intrinsic("chr.to_utf8")]         charToUtf8         : Char -> String
+#[intrinsic("str.eq")]              strEq              : String -> String -> Bool
+#[intrinsic("str.lt")]              strLt              : String -> String -> Bool
+
+#[intrinsic("bytes.create")]   bytesCreate    : Nat -> Char ->[Unsafe] Bytes
+#[intrinsic("bytes.length")]   bytesLength    : Bytes ->[Unsafe] Nat
+#[intrinsic("bytes.get_cps")]  bytesGetCps    : r -> (Char -> r) -> Bytes -> Nat ->[Unsafe] r
+#[intrinsic("bytes.set")]      bytesSet       : Bytes -> Nat -> Char ->[Unsafe] Bool
+
+// Closed auto-synthesized Traits & Meta / AnyBox
+#[intrinsic("trait.send")]         Send                : Type -> Trait
+#[intrinsic("trait.has_field")]    HasField            : Type -> String -> Type -> Trait
+#[intrinsic("trait.typerep")]      TypeRep             : Type -> Trait
+#[intrinsic("trait.comptime_val")] ComptimeVal         : Type -> Trait
+#[intrinsic("meta.comptime")]      comptime            : ComptimeVal a => a -> a
+#[intrinsic("meta.reify_code")]    reifyCode           : ComptimeVal a => a -> Code a
+#[intrinsic("any.pack")]           anyPack             : TypeRep a => a -> AnyBox
+#[intrinsic("any.downcast")]       primAnyDowncast     : TypeRep a => r -> (a -> r) -> AnyBox -> r
+#[intrinsic("send_any.pack")]      sendAnyPack         : { TypeRep a, Send a } => a -> SendAnyBox
+#[intrinsic("send_any.downcast")]  primSendAnyDowncast : TypeRep a => r -> (a -> r) -> SendAnyBox -> r

@@ -1,0 +1,21 @@
+#![no_implicit_prelude]
+#[export] import Core.Prim.{ Unit, Local, Scope, RawCont, Continuation, scopeRun, scopeOnExit, scopeOnAbort, scopeUncancelable, scopeAdopt, contTryResumeCps }
+import Core.Types.{ Option, None, Some }
+
+run : (forall s. Scope s e ->[Local s, ..e] a) ->[e] a
+run body = scopeRun body
+
+onExit : Scope s e -> (->[Local s, ..e] Unit) ->[Local s] Unit
+onExit sc cleanup = scopeOnExit sc cleanup
+
+onAbort : Scope s e -> (->[Local s, ..e] Unit) ->[Local s] Unit
+onAbort sc rollback = scopeOnAbort sc rollback
+
+uncancelable : (->[e] a) ->[e] a
+uncancelable body = scopeUncancelable body
+
+adopt : Scope s e -> RawCont ek a b ->[Local s] Continuation s (a ->[..ek] b)
+adopt sc raw = scopeAdopt sc raw
+
+Continuation.tryResume : Continuation s (a ->[..ek] b) -> a ->[Local s, ..ek] Option b
+Continuation.tryResume cont v = contTryResumeCps None Some cont v

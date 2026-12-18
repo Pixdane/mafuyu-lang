@@ -1,0 +1,36 @@
+(test
+ (name frontend_test)
+ (modules frontend_test)
+ (libraries alcotest mafuyu_common mafuyu_syntax mafuyu_resolve)
+ (deps (source_tree ../../stdlib) (source_tree fixtures)))
+
+(test
+ (name type_kernel_test)
+ (modules type_kernel_test)
+ (libraries alcotest mafuyu_common mafuyu_core mafuyu_elab_tcb mafuyu_infer
+   mafuyu_core_lint zarith))
+
+(test
+ (name elaborate_test)
+ (modules elaborate_test)
+ (libraries alcotest mafuyu_common mafuyu_syntax mafuyu_resolve mafuyu_core
+   mafuyu_elab_tcb mafuyu_infer mafuyu_core_lint mafuyu_elab zarith)
+ (deps (source_tree ../../stdlib) (source_tree fixtures)))
+
+(test
+ (name vm_runtime_test)
+ (modules vm_runtime_test)
+ (libraries alcotest mafuyu_common mafuyu_core mafuyu_lower mafuyu_runtime
+   mafuyu_vm zarith))
+
+(test
+ (name native_backend_test)
+ (modules native_backend_test)
+ (libraries alcotest qcheck qcheck-alcotest mafuyu_common mafuyu_core
+   mafuyu_lower mafuyu_runtime mafuyu_vm mafuyu_ocaml_backend zarith unix))
+
+(test
+ (name live_kernel_test)
+ (modules live_kernel_test)
+ (libraries alcotest mafuyu_common mafuyu_core mafuyu_lower mafuyu_runtime
+   mafuyu_vm mafuyu_kernel mafuyu_rpc zarith))

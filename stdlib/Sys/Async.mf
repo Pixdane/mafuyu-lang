@@ -1,0 +1,74 @@
+#![no_implicit_prelude]
+#[export] import Core.Prim.{ Unit, Void, Bool, Nat, Array, Local, Scope, Task, AsyncMutex, AsyncQueue, AsyncPromise }
+import Core.Types.{ Option }
+
+Async : Effect
+Async = {
+  yieldNow : Unit -> Unit
+}
+
+Clock : Effect
+Clock = {
+  now   : Unit -> Core.Prim.Float
+  sleep : Core.Prim.Float -> Unit
+}
+
+Mutex : Type
+Mutex = AsyncMutex
+
+Queue : Type -> Type
+Queue a = AsyncQueue a
+
+Promise : Type -> Type
+Promise a = AsyncPromise a
+
+#[intrinsic("async.both")]
+both : (->[Async, ..e] a) -> (->[Async, ..e] b) ->[Async, ..e] (a, b)
+
+#[intrinsic("async.all")]
+all : Array (->[Async, ..e] a) ->[Async, ..e] Array a
+
+#[intrinsic("async.race")]
+race : (->[Async, ..e] a) -> (->[Async, ..e] a) ->[Async, ..e] a
+
+#[intrinsic("async.spawn")]
+spawn : Scope s [Async, ..e] -> (->[Local s, Async, ..e] a) ->[Local s, Async] Task s a
+
+#[intrinsic("async.spawn_daemon")]
+spawnDaemon : Scope s [Async, ..e] -> (~>[Local s, Async, ..e] Void) ->[Local s, Async] Unit
+
+#[intrinsic("async.task_await")]
+Task.await : Task s a -> Unit ->[Local s, Async, ..e] a
+
+#[intrinsic("async.task_poll")]
+Task.poll : Task s a -> Unit ->[Local s, Async] Option a
+
+#[intrinsic("async.task_cancel")]
+Task.cancel : Task s a -> Unit ->[Local s, Async] Unit
+
+#[intrinsic("async.mutex_new")]
+Mutex.new : Unit ->[Async] AsyncMutex
+
+#[intrinsic("async.mutex_with_lock")]
+Mutex.withLock : AsyncMutex -> (->[Async, ..e] a) ~>[Async, ..e] a
+
+#[intrinsic("async.queue_bounded")]
+Queue.bounded : Nat ->[Async] AsyncQueue a
+
+#[intrinsic("async.queue_push")]
+Queue.push : AsyncQueue a -> a ~>[Async] Unit
+
+#[intrinsic("async.queue_pop")]
+Queue.pop : AsyncQueue a -> Unit ~>[Async] a
+
+#[intrinsic("async.promise_new")]
+Promise.new : Unit ->[Async] AsyncPromise a
+
+#[intrinsic("async.promise_fulfill")]
+Promise.fulfill : AsyncPromise a -> a ->[Async] Bool
+
+#[intrinsic("async.promise_await")]
+Promise.await : AsyncPromise a -> Unit ~>[Async] a
+
+#[intrinsic("async.run_test")]
+runTest : (->[Async, Clock, ..e] a) ->[e] a

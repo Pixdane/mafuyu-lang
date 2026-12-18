@@ -1,0 +1,5 @@
+(library
+ (name mafuyu_kernel)
+ (wrapped false)
+ (libraries mafuyu_common mafuyu_core mafuyu_lower mafuyu_runtime mafuyu_vm
+   zarith unix))
